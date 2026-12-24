@@ -1,0 +1,4 @@
+//! A look-aside cache with leases, after "Scaling Memcache at Facebook"
+//! (NSDI 2013). The decisions are in DECISIONS.md.
+
+pub mod cache;
