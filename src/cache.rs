@@ -23,6 +23,7 @@ pub enum Lookup {
     Wait(Option<Vec<u8>>),
 }
 
+#[derive(Clone)]
 enum State {
     Cached(Vec<u8>),
     Missing {
@@ -34,12 +35,14 @@ enum State {
     },
 }
 
+#[derive(Clone)]
 struct Slot {
     state: State,
     /// When it was last used, as a key into `order`.
     used: u64,
 }
 
+#[derive(Clone)]
 pub struct Cache {
     slots: HashMap<Vec<u8>, Slot>,
     /// Every key, by when it was last used.

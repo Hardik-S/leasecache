@@ -6,3 +6,7 @@ license = "MIT"
 description = "Memcache leases and log-driven invalidation in front of faultline"
 
 [dependencies]
+
+# tests/races.rs runs about 600,000 interleavings.
+[profile.test]
+opt-level = 2
