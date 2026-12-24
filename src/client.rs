@@ -1,0 +1,81 @@
+//! A connection to the cache server, one request at a time.
+
+use crate::cache::{Lookup, Token};
+use crate::proto::{Request, decode_lookup};
+use fl_server::frame;
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+/// Any call can fail, and none is retried: the cache may be down, and what
+/// to do without it is the caller's to decide. The next call connects again.
+pub struct CacheClient {
+    addr: SocketAddr,
+    conn: Option<TcpStream>,
+    /// How long to wait for a connection, and then for an answer.
+    pub timeout: Duration,
+}
+
+impl CacheClient {
+    pub fn new(addr: SocketAddr) -> CacheClient {
+        CacheClient {
+            addr,
+            conn: None,
+            timeout: Duration::from_millis(200),
+        }
+    }
+
+    pub fn get(&mut self, key: &[u8]) -> io::Result<Lookup> {
+        let answer = self.call(&Request::Get(key.to_vec()))?;
+        decode_lookup(&answer).ok_or_else(bad_answer)
+    }
+
+    /// Whether the value was taken (see `Cache::fill`).
+    pub fn fill(&mut self, key: &[u8], token: Token, value: &[u8]) -> io::Result<bool> {
+        self.yes_or_no(&Request::Fill(key.to_vec(), token, value.to_vec()))
+    }
+
+    pub fn set(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
+        self.yes_or_no(&Request::Set(key.to_vec(), value.to_vec()))
+            .map(drop)
+    }
+
+    pub fn delete(&mut self, keys: Vec<Vec<u8>>) -> io::Result<()> {
+        self.yes_or_no(&Request::Delete(keys)).map(drop)
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.yes_or_no(&Request::Flush).map(drop)
+    }
+
+    fn yes_or_no(&mut self, request: &Request) -> io::Result<bool> {
+        match self.call(request)?[..] {
+            [0] => Ok(false),
+            [1] => Ok(true),
+            _ => Err(bad_answer()),
+        }
+    }
+
+    fn call(&mut self, request: &Request) -> io::Result<Vec<u8>> {
+        // Out of `self` until it has answered: after a timeout, a late answer
+        // must not be taken for the answer to the next request.
+        let mut conn = match self.conn.take() {
+            Some(conn) => conn,
+            None => {
+                let conn = TcpStream::connect_timeout(&self.addr, self.timeout)?;
+                conn.set_nodelay(true)?;
+                conn.set_read_timeout(Some(self.timeout))?;
+                conn.set_write_timeout(Some(self.timeout))?;
+                conn
+            }
+        };
+        frame::write(&mut conn, &request.encode())?;
+        let answer = frame::read(&mut conn)?.ok_or(io::ErrorKind::UnexpectedEof)?;
+        self.conn = Some(conn);
+        Ok(answer)
+    }
+}
+
+fn bad_answer() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "bad answer from the cache")
+}
