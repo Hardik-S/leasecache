@@ -1,0 +1,39 @@
+# leasecache: decisions
+
+Numbered. A decision changes only through a new entry that names the one it replaces.
+
+## L1. Goal
+A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline), built to the lease and invalidation design in *Scaling Memcache at Facebook* (Nishtala et al., NSDI 2013), sections 3.2.1 and 4.1. Two claims, each to be shown and not just stated:
+- **No stale set sticks.** Once the invalidation for a write has reached the cache, no value older than that write is cached.
+- **A hot key's misses don't become a herd.** While one client fetches a missing key, the others wait for it or take a value marked stale.
+
+**Out of scope:** pools, regional replication, the gutter (standby servers for failed ones), UDP gets, slab allocation, and being production-ready.
+
+## L2. Look-aside, and what the store must give
+- A read asks the cache, and on a miss reads the database and fills the cache. A write goes to the database, then deletes the key from the cache. The cache never writes to the database.
+- **This leans on faultline's reads being linearizable.** A client that gets a lease reads the database after that, so it sees every write committed before the lease was given. With a lagging read replica that is false, and a lease would protect nothing (the paper needs remote markers for that case).
+
+## L3. Leases
+- A miss may return a lease: a token bound to the key. Only a fill that carries the key's current token is taken.
+- **Deleting the key voids its lease,** even if nothing was cached. That closes the stale set: a client reads the old value, another writes and deletes, and the first then fills with what it read.
+- **One lease at a time per key.** Other clients that miss are told someone is fetching. If the holder dies, the lease can be given again after a time limit, and the old token stops working.
+- **Difference from the paper:** it gives a token at most every 10 seconds per key, deletes or not. Here a delete lets the next miss have one at once. Database reads of a key are then bounded by its writes, not by the clock, and nobody waits 10 seconds after a write.
+- **Tokens start at a random number.** Counting from 1 after a restart would give out tokens that clients from before the restart still hold.
+
+## L4. Stale values
+- A deleted value is kept for a short while, marked stale. A client told that someone is fetching can take it instead of waiting.
+- Clients have to ask for this. By default a read waits.
+
+## L5. Invalidation from the log
+- The client deletes the key after its write, so it reads its own writes. That isn't enough: it can die in between, or its delete can get lost.
+- **So a daemon also follows faultline's committed log and deletes every key written,** as mcsqueal follows MySQL's. It starts from the oldest entry and moves on only once the cache has taken the deletes.
+- **If the log it needs is compacted away, it flushes the whole cache.** Anything could have changed.
+- **What isn't bounded:** while the daemon can't reach the cache but clients can, stale values stay. The paper has the same gap.
+
+## L6. Shape
+- The cache is a plain data structure that is told the time and never asks for it. The TCP server is a thin shell around it, so the rules above are tested without sockets or sleeps.
+- It uses faultline's framing and client crate, pinned to a commit.
+
+## L7. Evidence
+- Every interleaving of a few clients, writes and the daemon is run against the L1 claim, and the same check has to fail with plain sets instead of leases.
+- A herd experiment measures database reads and stale reads for a hot key, with and without leases.
