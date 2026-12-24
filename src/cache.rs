@@ -160,6 +160,14 @@ impl Cache {
         slot.state = State::Missing { stale, lease: None };
     }
 
+    /// Forgets everything, leases and stale values too. For when writes may
+    /// have been missed, and any value could be old.
+    pub fn flush(&mut self) {
+        self.slots.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+
     fn remove(&mut self, key: &[u8]) {
         if let Some(slot) = self.slots.remove(key) {
             self.order.remove(&slot.used);
@@ -283,6 +291,22 @@ mod tests {
         assert!(!c.fill(b"k", old, b"v1".to_vec()));
         assert!(c.fill(b"k", new, b"v2".to_vec()));
         assert_eq!(c.get(0, b"k"), hit(b"v2"));
+    }
+
+    /// A flush voids leases like a delete does, and the tokens go on counting.
+    #[test]
+    fn a_flush_leaves_nothing() {
+        let mut c = cache(1000);
+        c.set(b"cached", b"v".to_vec());
+        c.set(b"stale", b"v".to_vec());
+        c.delete(0, b"stale");
+        let token = miss(&mut c, b"leased");
+        c.flush();
+        assert!(!c.fill(b"leased", token, b"v".to_vec()));
+        for key in [&b"cached"[..], b"stale", b"leased"] {
+            assert_ne!(miss(&mut c, key), token);
+            assert_eq!(c.get(0, key), Lookup::Wait(None));
+        }
     }
 
     /// An evicted key loses its lease as well, or a delete that came while
