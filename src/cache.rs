@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, HashMap};
 /// map entries. Without it, a million empty values would count as nothing.
 const OVERHEAD: usize = 100;
 
+/// Nanoseconds on any clock that never goes back.
+pub type Nanos = u64;
+
 /// The right to fill one key, once.
 pub type Token = u64;
 
@@ -15,12 +18,18 @@ pub enum Lookup {
     Hit(Vec<u8>),
     /// Not cached. Read the database, then `fill` with this token.
     Miss(Token),
+    /// Not cached, and another client holds the lease. Ask again shortly.
+    Wait,
 }
 
 enum State {
     Cached(Vec<u8>),
-    /// Not cached, but whoever holds this token may fill it.
-    Leased(Token),
+    /// Not cached, but whoever holds this token may fill it. From `until`
+    /// on, the next miss gets a new one instead.
+    Leased {
+        token: Token,
+        until: Nanos,
+    },
 }
 
 struct Slot {
@@ -37,40 +46,57 @@ pub struct Cache {
     uses: u64,
     bytes: usize,
     capacity: usize,
+    lease_time: Nanos,
     last_token: Token,
 }
 
 fn cost(key: &[u8], state: &State) -> usize {
     let value = match state {
         State::Cached(value) => value.len(),
-        State::Leased(_) => 0,
+        State::Leased { .. } => 0,
     };
     // The key is held twice, in `slots` and in `order`.
     OVERHEAD + 2 * key.len() + value
 }
 
 impl Cache {
-    /// A cache that holds at most `capacity` bytes. Its tokens count up from
+    /// A cache that holds at most `capacity` bytes. If the client that got a
+    /// key's lease hasn't filled it within `lease_time`, another gets one.
+    /// Tokens count up from
     /// `first_token`, which a server picks at random: after a restart, no
     /// token from before may be given out again (L3).
-    pub fn new(capacity: usize, first_token: Token) -> Cache {
+    pub fn new(capacity: usize, lease_time: Nanos, first_token: Token) -> Cache {
         Cache {
             slots: HashMap::new(),
             order: BTreeMap::new(),
             uses: 0,
             bytes: 0,
             capacity,
+            lease_time,
             last_token: first_token,
         }
     }
 
-    pub fn get(&mut self, key: &[u8]) -> Lookup {
+    pub fn get(&mut self, now: Nanos, key: &[u8]) -> Lookup {
         if let Some(value) = self.touch(key) {
             return Lookup::Hit(value);
         }
+        if let Some(State::Leased { until, .. }) = self.state(key)
+            && now < *until
+        {
+            return Lookup::Wait;
+        }
         self.last_token = self.last_token.wrapping_add(1);
-        self.put(key, State::Leased(self.last_token));
+        let lease = State::Leased {
+            token: self.last_token,
+            until: now.saturating_add(self.lease_time),
+        };
+        self.put(key, lease);
         Lookup::Miss(self.last_token)
+    }
+
+    fn state(&self, key: &[u8]) -> Option<&State> {
+        self.slots.get(key).map(|slot| &slot.state)
     }
 
     /// The value, if it is cached, which makes the key the last to go.
@@ -90,8 +116,8 @@ impl Cache {
     /// the key's: a delete since then means that the value may be old.
     /// Returns whether it was taken.
     pub fn fill(&mut self, key: &[u8], token: Token, value: Vec<u8>) -> bool {
-        let current = match self.slots.get(key).map(|slot| &slot.state) {
-            Some(State::Leased(lease)) => *lease == token,
+        let current = match self.state(key) {
+            Some(State::Leased { token: lease, .. }) => *lease == token,
             _ => false,
         };
         if current {
@@ -140,8 +166,14 @@ impl Cache {
 mod tests {
     use super::*;
 
+    const LEASE: Nanos = 10;
+
+    fn cache(capacity: usize) -> Cache {
+        Cache::new(capacity, LEASE, 0)
+    }
+
     fn miss(c: &mut Cache, key: &[u8]) -> Token {
-        match c.get(key) {
+        match c.get(0, key) {
             Lookup::Miss(token) => token,
             other => panic!("{other:?}"),
         }
@@ -155,14 +187,14 @@ mod tests {
     /// longest, which is not the one that was set first.
     #[test]
     fn the_least_recently_used_key_goes_first() {
-        let mut c = Cache::new(3 * cost(b"a", &State::Cached(b"1".to_vec())), 0);
+        let mut c = cache(3 * cost(b"a", &State::Cached(b"1".to_vec())));
         for key in [b"a", b"b", b"c"] {
             c.set(key, b"1".to_vec());
         }
-        assert_eq!(c.get(b"a"), hit(b"1"));
+        assert_eq!(c.get(0, b"a"), hit(b"1"));
         c.set(b"d", b"1".to_vec());
         for key in [b"a", b"c", b"d"] {
-            assert_eq!(c.get(key), hit(b"1"));
+            assert_eq!(c.get(0, key), hit(b"1"));
         }
         miss(&mut c, b"b");
     }
@@ -171,7 +203,7 @@ mod tests {
     /// is held, and within the limit.
     #[test]
     fn bytes_are_counted_and_bounded() {
-        let mut c = Cache::new(1000, 0);
+        let mut c = cache(1000);
         for i in 0..500usize {
             let key = [(i * 7 % 13) as u8];
             let value = vec![0; i * 31 % 400];
@@ -179,7 +211,7 @@ mod tests {
                 0 => c.delete(&key),
                 1 | 2 => c.set(&key, value),
                 _ => {
-                    if let Lookup::Miss(token) = c.get(&key) {
+                    if let Lookup::Miss(token) = c.get(0, &key) {
                         c.fill(&key, token, value);
                     }
                 }
@@ -194,7 +226,7 @@ mod tests {
 
     #[test]
     fn a_value_too_big_to_keep_still_replaces_the_old_one() {
-        let mut c = Cache::new(500, 0);
+        let mut c = cache(500);
         c.set(b"k", b"old".to_vec());
         c.set(b"k", vec![0; 500]);
         miss(&mut c, b"k");
@@ -202,13 +234,13 @@ mod tests {
 
     #[test]
     fn a_lease_fills_its_key_once() {
-        let mut c = Cache::new(1000, 0);
+        let mut c = cache(1000);
         let token = miss(&mut c, b"k");
         assert!(!c.fill(b"other", token, b"v".to_vec()), "bound to its key");
         assert!(c.fill(b"k", token, b"v".to_vec()));
-        assert_eq!(c.get(b"k"), hit(b"v"));
+        assert_eq!(c.get(0, b"k"), hit(b"v"));
         assert!(!c.fill(b"k", token, b"w".to_vec()), "used up");
-        assert_eq!(c.get(b"k"), hit(b"v"));
+        assert_eq!(c.get(0, b"k"), hit(b"v"));
     }
 
     /// The stale set (§3.2.1): a client reads v1, then a write and its delete
@@ -216,25 +248,55 @@ mod tests {
     /// delete came, and it must count all the same.
     #[test]
     fn a_delete_voids_the_lease() {
-        let mut c = Cache::new(1000, 0);
+        let mut c = cache(1000);
         let old = miss(&mut c, b"k");
         c.delete(b"k");
         assert!(!c.fill(b"k", old, b"v1".to_vec()));
         let new = miss(&mut c, b"k");
         assert!(!c.fill(b"k", old, b"v1".to_vec()));
         assert!(c.fill(b"k", new, b"v2".to_vec()));
-        assert_eq!(c.get(b"k"), hit(b"v2"));
+        assert_eq!(c.get(0, b"k"), hit(b"v2"));
     }
 
     /// An evicted key loses its lease as well, or a delete that came while
     /// it was gone would go unnoticed.
     #[test]
     fn eviction_voids_the_lease() {
-        let mut c = Cache::new(300, 0);
+        let mut c = cache(300);
         let token = miss(&mut c, b"k");
         c.set(b"big", vec![0; 150]);
         c.delete(b"k");
         assert!(!c.fill(b"k", token, b"v1".to_vec()));
-        assert_eq!(c.get(b"big"), hit(&[0; 150]));
+        assert_eq!(c.get(0, b"big"), hit(&[0; 150]));
+    }
+
+    /// The herd (§3.2.1): of all the clients that miss, one goes to the
+    /// database. If it never fills, another takes over once its time is up,
+    /// and then the first one's fill comes too late.
+    #[test]
+    fn one_client_fetches_and_the_rest_wait() {
+        let mut c = cache(1000);
+        let first = miss(&mut c, b"k");
+        for now in 0..LEASE {
+            assert_eq!(c.get(now, b"k"), Lookup::Wait);
+        }
+        let Lookup::Miss(second) = c.get(LEASE, b"k") else {
+            panic!("the lease ran out");
+        };
+        assert_eq!(c.get(LEASE, b"k"), Lookup::Wait);
+        assert!(!c.fill(b"k", first, b"late".to_vec()));
+        assert!(c.fill(b"k", second, b"v".to_vec()));
+        assert_eq!(c.get(LEASE, b"k"), hit(b"v"));
+    }
+
+    /// A delete lets the next miss fetch at once, though the lease it voided
+    /// had time left (L3).
+    #[test]
+    fn a_delete_ends_the_wait() {
+        let mut c = cache(1000);
+        miss(&mut c, b"k");
+        assert_eq!(c.get(0, b"k"), Lookup::Wait);
+        c.delete(b"k");
+        miss(&mut c, b"k");
     }
 }
