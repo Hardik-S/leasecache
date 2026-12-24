@@ -1,15 +1,17 @@
-//! The store client on a real 3-node faultline cluster and a real cache
+//! The store client and the daemon on a real 3-node faultline cluster and a real cache
 //! server, all on loopback.
 
 use fl_server::client::Client;
 use fl_server::server as faultline;
+use fl_server::tail::Tail;
 use leasecache::cache::Lookup;
 use leasecache::client::CacheClient;
+use leasecache::daemon::Daemon;
 use leasecache::server::{self, Config, Handle};
 use leasecache::store::Store;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Cluster {
     nodes: Vec<faultline::Handle>,
@@ -118,5 +120,70 @@ fn the_cache_can_be_down() {
     assert_eq!(store.get(b"k").unwrap(), Some(b"v2".to_vec()));
     let maybe_stale = store.get_maybe_stale(b"k").unwrap();
     assert_eq!(maybe_stale, (Some(b"v2".to_vec()), false));
+    cluster.stop();
+}
+
+/// Steps the daemon until `key` is no longer cached.
+fn step_until_deleted(daemon: &mut Daemon, cache: &mut CacheClient, key: &[u8]) {
+    let give_up = Instant::now() + Duration::from_secs(10);
+    while matches!(cache.get(key).unwrap(), Lookup::Hit(_)) {
+        assert!(Instant::now() < give_up, "still cached");
+        // A node that has just started may not know a leader yet.
+        if !daemon.step().unwrap_or(false) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// A writer that dies before its delete leaves an old value behind, and the
+/// daemon removes it. While the cache is down the daemon keeps its place, so
+/// the delete comes once the cache is back.
+#[test]
+fn the_daemon_deletes_what_a_dead_writer_left() {
+    let cluster = Cluster::start("daemon", 10_000);
+    let cache = serve("127.0.0.1:0");
+    let addr = cache.addr();
+    let mut client = CacheClient::new(addr);
+    let mut daemon = Daemon::new(Tail::new(cluster.addrs.clone()), CacheClient::new(addr));
+    let mut store = Store::new(cluster.client(), CacheClient::new(addr));
+    store.put(b"k", b"v1").unwrap();
+    store.get(b"k").unwrap();
+    cluster.client().put(b"k", b"v2").unwrap(); // and no delete
+    assert_eq!(store.get(b"k").unwrap(), Some(b"v1".to_vec()));
+    step_until_deleted(&mut daemon, &mut client, b"k");
+    assert_eq!(store.get(b"k").unwrap(), Some(b"v2".to_vec()));
+
+    while daemon.step().unwrap() {} // up to date with the node it asks
+    cluster.client().put(b"k", b"v3").unwrap();
+    cache.stop();
+    // Nothing to report until that node has heard of the write.
+    let give_up = Instant::now() + Duration::from_secs(10);
+    while daemon.step().is_ok() {
+        assert!(Instant::now() < give_up, "the write never arrived");
+    }
+    let cache = serve(&addr.to_string());
+    let _ = client.get(b"k"); // its connection was to the old server
+    client.set(b"k", b"old").unwrap();
+    step_until_deleted(&mut daemon, &mut client, b"k");
+    cache.stop();
+    cluster.stop();
+}
+
+/// With the start of the log gone, a key could have been written without the
+/// daemon knowing: one that no log entry names goes too.
+#[test]
+fn the_daemon_flushes_when_the_log_was_compacted() {
+    let cluster = Cluster::start("compacted", 5);
+    let cache = serve("127.0.0.1:0");
+    let mut db = cluster.client();
+    for i in 0..50u8 {
+        db.put(b"written", &[i]).unwrap();
+    }
+    let mut client = CacheClient::new(cache.addr());
+    client.set(b"other", b"v").unwrap();
+    let tail = Tail::new(cluster.addrs.clone());
+    let mut daemon = Daemon::new(tail, CacheClient::new(cache.addr()));
+    step_until_deleted(&mut daemon, &mut client, b"other");
+    cache.stop();
     cluster.stop();
 }
