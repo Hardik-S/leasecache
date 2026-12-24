@@ -23,6 +23,7 @@ pub enum Lookup {
     Wait(Option<Vec<u8>>),
 }
 
+#[derive(Clone)]
 enum State {
     Cached(Vec<u8>),
     Missing {
@@ -34,12 +35,14 @@ enum State {
     },
 }
 
+#[derive(Clone)]
 struct Slot {
     state: State,
     /// When it was last used, as a key into `order`.
     used: u64,
 }
 
+#[derive(Clone)]
 pub struct Cache {
     slots: HashMap<Vec<u8>, Slot>,
     /// Every key, by when it was last used.
@@ -155,6 +158,14 @@ impl Cache {
         };
         // The same bytes under another name, so the count stays right.
         slot.state = State::Missing { stale, lease: None };
+    }
+
+    /// Forgets everything, leases and stale values too. For when writes may
+    /// have been missed, and any value could be old.
+    pub fn flush(&mut self) {
+        self.slots.clear();
+        self.order.clear();
+        self.bytes = 0;
     }
 
     fn remove(&mut self, key: &[u8]) {
@@ -280,6 +291,22 @@ mod tests {
         assert!(!c.fill(b"k", old, b"v1".to_vec()));
         assert!(c.fill(b"k", new, b"v2".to_vec()));
         assert_eq!(c.get(0, b"k"), hit(b"v2"));
+    }
+
+    /// A flush voids leases like a delete does, and the tokens go on counting.
+    #[test]
+    fn a_flush_leaves_nothing() {
+        let mut c = cache(1000);
+        c.set(b"cached", b"v".to_vec());
+        c.set(b"stale", b"v".to_vec());
+        c.delete(0, b"stale");
+        let token = miss(&mut c, b"leased");
+        c.flush();
+        assert!(!c.fill(b"leased", token, b"v".to_vec()));
+        for key in [&b"cached"[..], b"stale", b"leased"] {
+            assert_ne!(miss(&mut c, key), token);
+            assert_eq!(c.get(0, key), Lookup::Wait(None));
+        }
     }
 
     /// An evicted key loses its lease as well, or a delete that came while

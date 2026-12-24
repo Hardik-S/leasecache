@@ -1,0 +1,68 @@
+//! The cache server and its client, on real sockets.
+
+use leasecache::cache::Lookup;
+use leasecache::client::CacheClient;
+use leasecache::server::{self, Config, Handle};
+use std::net::TcpListener;
+use std::time::Duration;
+
+const CONFIG: Config = Config {
+    capacity: 1 << 20,
+    lease_time: Duration::from_secs(10),
+    stale_time: Duration::from_secs(10),
+};
+
+fn serve(addr: &str) -> Handle {
+    server::spawn(&CONFIG, TcpListener::bind(addr).unwrap()).unwrap()
+}
+
+/// Two clients through a miss, a delete and a fill: each sees what the other
+/// did, and the lease rules hold across connections.
+#[test]
+fn clients_share_leases_and_values() {
+    let server = serve("127.0.0.1:0");
+    let mut a = CacheClient::new(server.addr());
+    let mut b = CacheClient::new(server.addr());
+    let Lookup::Miss(old) = a.get(b"k").unwrap() else {
+        panic!("the cache is empty");
+    };
+    assert_eq!(b.get(b"k").unwrap(), Lookup::Wait(None));
+    b.delete(vec![b"other".to_vec(), b"k".to_vec()]).unwrap();
+    assert!(!a.fill(b"k", old, b"v1").unwrap());
+    let Lookup::Miss(token) = b.get(b"k").unwrap() else {
+        panic!("the lease was voided");
+    };
+    assert!(b.fill(b"k", token, b"v2").unwrap());
+    assert_eq!(a.get(b"k").unwrap(), Lookup::Hit(b"v2".to_vec()));
+
+    a.delete(vec![b"k".to_vec()]).unwrap();
+    assert!(matches!(a.get(b"k").unwrap(), Lookup::Miss(_)));
+    assert_eq!(b.get(b"k").unwrap(), Lookup::Wait(Some(b"v2".to_vec())));
+    a.set(b"k", b"v3").unwrap();
+    a.flush().unwrap();
+    assert!(matches!(b.get(b"k").unwrap(), Lookup::Miss(_)));
+    server.stop();
+}
+
+/// A client gets an error while the server is down and reconnects once it is
+/// back, but a lease from before the restart is worth nothing.
+#[test]
+fn a_restart_voids_leases_and_clients_reconnect() {
+    let server = serve("127.0.0.1:0");
+    let addr = server.addr();
+    let mut c = CacheClient::new(addr);
+    let Lookup::Miss(old) = c.get(b"k").unwrap() else {
+        panic!("the cache is empty");
+    };
+    server.stop();
+    assert!(c.get(b"k").is_err(), "hung up on");
+    assert!(c.get(b"k").is_err(), "nobody listens");
+
+    let server = serve(&addr.to_string());
+    let Lookup::Miss(new) = c.get(b"k").unwrap() else {
+        panic!("it came back empty");
+    };
+    assert!(!c.fill(b"k", old, b"old").unwrap());
+    assert!(c.fill(b"k", new, b"new").unwrap());
+    server.stop();
+}

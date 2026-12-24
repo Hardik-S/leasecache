@@ -1,0 +1,156 @@
+//! What a client and the cache server say to each other. Each request and
+//! each answer is one of faultline's frames (`len: u32 LE | payload`).
+//!
+//! Requests, with `key` as `len: u32 LE | bytes`:
+//! - `0 | key`: get. Answered with `0 | value`, `1 | token: u64 LE` for a
+//!   miss with a lease, `2` for wait, or `3 | value` for wait, with the
+//!   stale value.
+//! - `1 | token: u64 LE | key | value`: fill. Answered `1` if taken, or `0`.
+//! - `2 | key | value`: set. Answered `1`.
+//! - `3 | key*`: delete. Answered `1`.
+//! - `4`: flush. Answered `1`.
+//!
+//! The server hangs up on anything else.
+
+use crate::cache::{Lookup, Token};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    Get(Vec<u8>),
+    Fill(Vec<u8>, Token, Vec<u8>),
+    Set(Vec<u8>, Vec<u8>),
+    Delete(Vec<Vec<u8>>),
+    Flush,
+}
+
+impl Request {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Request::Get(key) => {
+                out.push(0);
+                put_key(&mut out, key);
+            }
+            Request::Fill(key, token, value) => {
+                out.push(1);
+                out.extend_from_slice(&token.to_le_bytes());
+                put_key(&mut out, key);
+                out.extend_from_slice(value);
+            }
+            Request::Set(key, value) => {
+                out.push(2);
+                put_key(&mut out, key);
+                out.extend_from_slice(value);
+            }
+            Request::Delete(keys) => {
+                out.push(3);
+                for key in keys {
+                    put_key(&mut out, key);
+                }
+            }
+            Request::Flush => out.push(4),
+        }
+        out
+    }
+
+    /// `None` for anything that isn't exactly one well-formed request.
+    pub fn decode(buf: &[u8]) -> Option<Request> {
+        let (tag, mut rest) = buf.split_first()?;
+        match tag {
+            0 => {
+                let key = take_key(&mut rest)?;
+                rest.is_empty().then_some(Request::Get(key))
+            }
+            1 => {
+                let (token, mut rest) = rest.split_first_chunk()?;
+                let key = take_key(&mut rest)?;
+                let token = Token::from_le_bytes(*token);
+                Some(Request::Fill(key, token, rest.to_vec()))
+            }
+            2 => Some(Request::Set(take_key(&mut rest)?, rest.to_vec())),
+            3 => {
+                let mut keys = Vec::new();
+                while !rest.is_empty() {
+                    keys.push(take_key(&mut rest)?);
+                }
+                Some(Request::Delete(keys))
+            }
+            4 => rest.is_empty().then_some(Request::Flush),
+            _ => None,
+        }
+    }
+}
+
+pub fn encode_lookup(lookup: &Lookup) -> Vec<u8> {
+    match lookup {
+        Lookup::Hit(value) => [&[0], &value[..]].concat(),
+        Lookup::Miss(token) => [&[1], &token.to_le_bytes()[..]].concat(),
+        Lookup::Wait(None) => vec![2],
+        Lookup::Wait(Some(stale)) => [&[3], &stale[..]].concat(),
+    }
+}
+
+pub fn decode_lookup(buf: &[u8]) -> Option<Lookup> {
+    let (tag, rest) = buf.split_first()?;
+    match tag {
+        0 => Some(Lookup::Hit(rest.to_vec())),
+        1 => Some(Lookup::Miss(Token::from_le_bytes(rest.try_into().ok()?))),
+        2 if rest.is_empty() => Some(Lookup::Wait(None)),
+        3 => Some(Lookup::Wait(Some(rest.to_vec()))),
+        _ => None,
+    }
+}
+
+fn put_key(out: &mut Vec<u8>, key: &[u8]) {
+    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    out.extend_from_slice(key);
+}
+
+fn take_key(buf: &mut &[u8]) -> Option<Vec<u8>> {
+    let (len, rest) = buf.split_first_chunk()?;
+    let (key, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+    *buf = rest;
+    Some(key.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_round_trip_and_garbage_is_refused() {
+        let (k, v) = (b"key".to_vec(), b"value".to_vec());
+        for request in [
+            Request::Get(k.clone()),
+            Request::Fill(k.clone(), 1 << 40, v.clone()),
+            Request::Set(k.clone(), vec![]),
+            Request::Delete(vec![k.clone(), vec![], v]),
+            Request::Delete(vec![]),
+            Request::Flush,
+        ] {
+            assert_eq!(Request::decode(&request.encode()), Some(request));
+        }
+        let get = Request::Get(k.clone()).encode();
+        for cut in 0..get.len() {
+            assert_eq!(Request::decode(&get[..cut]), None, "cut at {cut}");
+        }
+        let long_key = [&[3][..], &u32::MAX.to_le_bytes(), &k].concat();
+        for garbage in [&[9][..], &[4, 0], &[&get[..], &[0]].concat(), &long_key] {
+            assert_eq!(Request::decode(garbage), None, "{garbage:?}");
+        }
+    }
+
+    #[test]
+    fn lookups_round_trip() {
+        for lookup in [
+            Lookup::Hit(vec![]),
+            Lookup::Hit(b"v".to_vec()),
+            Lookup::Miss(u64::MAX),
+            Lookup::Wait(None),
+            Lookup::Wait(Some(vec![])),
+        ] {
+            assert_eq!(decode_lookup(&encode_lookup(&lookup)), Some(lookup));
+        }
+        assert_eq!(decode_lookup(&[1, 2, 3]), None);
+    }
+}
