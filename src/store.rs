@@ -1,0 +1,94 @@
+//! What an application uses: faultline with the cache beside it (L2). Reads
+//! ask the cache first. Writes go to the database and then delete the key.
+
+use crate::cache::{Lookup, Token};
+use crate::client::CacheClient;
+use fl_server::client::Client;
+use std::io;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long to wait before asking again for a key someone else is fetching.
+const POLL: Duration = Duration::from_millis(2);
+
+/// The cache only ever makes this faster: none of its errors are returned.
+pub struct Store {
+    db: Client,
+    cache: CacheClient,
+    /// How long to wait for someone else's fill before reading the database.
+    pub patience: Duration,
+}
+
+impl Store {
+    pub fn new(db: Client, cache: CacheClient) -> Store {
+        Store {
+            db,
+            cache,
+            patience: Duration::from_millis(500),
+        }
+    }
+
+    pub fn get(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let give_up = Instant::now() + self.patience;
+        loop {
+            match self.lookup(key) {
+                Some(Lookup::Hit(cached)) => return Ok(decode(&cached)),
+                Some(Lookup::Miss(token)) => return self.fetch(key, token),
+                Some(Lookup::Wait(_)) if Instant::now() < give_up => thread::sleep(POLL),
+                Some(Lookup::Wait(_)) | None => return self.db.get(key),
+            }
+        }
+    }
+
+    /// Like `get`, but rather than wait for someone else's fill it takes the
+    /// value from before the last write, if that is still around. The bool
+    /// says whether it did (L4).
+    pub fn get_maybe_stale(&mut self, key: &[u8]) -> io::Result<(Option<Vec<u8>>, bool)> {
+        match self.lookup(key) {
+            Some(Lookup::Hit(cached)) => Ok((decode(&cached), false)),
+            Some(Lookup::Miss(token)) => Ok((self.fetch(key, token)?, false)),
+            Some(Lookup::Wait(Some(stale))) => Ok((decode(&stale), true)),
+            Some(Lookup::Wait(None)) | None => Ok((self.get(key)?, false)),
+        }
+    }
+
+    /// After an error the write may or may not have taken effect, so the key
+    /// is deleted from the cache either way. If that fails, or this process
+    /// dies first, the daemon still does it (L5).
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
+        let written = self.db.put(key, value);
+        let _ = self.cache.delete(vec![key.to_vec()]);
+        written
+    }
+
+    /// `None` if the cache can't be asked.
+    // ponytail: a cache that hangs costs every read a timeout; skip it for a
+    // while after an error if that ever matters.
+    fn lookup(&mut self, key: &[u8]) -> Option<Lookup> {
+        self.cache.get(key).ok()
+    }
+
+    /// The read comes after the lease, which is what makes the fill safe: it
+    /// sees every write whose delete came before the lease (L2).
+    fn fetch(&mut self, key: &[u8], token: Token) -> io::Result<Option<Vec<u8>>> {
+        let value = self.db.get(key)?;
+        let _ = self.cache.fill(key, token, &encode(value.as_deref()));
+        Ok(value)
+    }
+}
+
+/// `0` for a key that isn't in the database, or `1 | value`. Absent keys are
+/// cached too, or each read of one would be a miss that nobody fills.
+fn encode(value: Option<&[u8]>) -> Vec<u8> {
+    match value {
+        None => vec![0],
+        Some(value) => [&[1], value].concat(),
+    }
+}
+
+fn decode(cached: &[u8]) -> Option<Vec<u8>> {
+    match cached.split_first() {
+        Some((1, value)) => Some(value.to_vec()),
+        _ => None,
+    }
+}
