@@ -41,6 +41,11 @@ impl Handle {
         self.addr
     }
 
+    /// Serves until the process ends.
+    pub fn wait(self) {
+        self.accept.join().expect("accept thread panicked");
+    }
+
     /// Closes the listener and answers no further request. A connection is
     /// hung up on when it sends its next one.
     pub fn stop(self) {
