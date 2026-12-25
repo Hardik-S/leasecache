@@ -1,6 +1,6 @@
 //! The cache server and its client, on real sockets.
 
-use leasecache::cache::Lookup;
+use leasecache::cache::{Lookup, Stats};
 use leasecache::client::CacheClient;
 use leasecache::server::{self, Config, Handle};
 use std::net::TcpListener;
@@ -41,6 +41,16 @@ fn clients_share_leases_and_values() {
     a.set(b"k", b"v3").unwrap();
     a.flush().unwrap();
     assert!(matches!(b.get(b"k").unwrap(), Lookup::Miss(_)));
+    let everyones = Stats {
+        hits: 1,
+        misses: 4,
+        waits: 1,
+        stale: 1,
+        fills: 1,
+        refused: 1,
+        evictions: 0,
+    };
+    assert_eq!(a.stats().unwrap(), everyones);
     server.stop();
 }
 

@@ -4,7 +4,7 @@
 // and not the sockets, ever limits throughput.
 
 use crate::cache::{Cache, Nanos};
-use crate::proto::{Request, encode_lookup};
+use crate::proto::{Request, encode_lookup, encode_stats};
 use fl_server::frame;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
@@ -128,6 +128,7 @@ impl Shared {
                 }
             }
             Request::Flush => cache.flush(),
+            Request::Stats => return encode_stats(&cache.stats()),
         }
         vec![1]
     }

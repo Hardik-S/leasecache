@@ -9,10 +9,12 @@
 //! - `2 | key | value`: set. Answered `1`.
 //! - `3 | key*`: delete. Answered `1`.
 //! - `4`: flush. Answered `1`.
+//! - `5`: stats. Answered with the seven counts, each a `u64 LE`, in the order
+//!   `Stats` declares them.
 //!
 //! The server hangs up on anything else.
 
-use crate::cache::{Lookup, Token};
+use crate::cache::{Lookup, Stats, Token};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -21,6 +23,7 @@ pub enum Request {
     Set(Vec<u8>, Vec<u8>),
     Delete(Vec<Vec<u8>>),
     Flush,
+    Stats,
 }
 
 impl Request {
@@ -49,6 +52,7 @@ impl Request {
                 }
             }
             Request::Flush => out.push(4),
+            Request::Stats => out.push(5),
         }
         out
     }
@@ -76,6 +80,7 @@ impl Request {
                 Some(Request::Delete(keys))
             }
             4 => rest.is_empty().then_some(Request::Flush),
+            5 => rest.is_empty().then_some(Request::Stats),
             _ => None,
         }
     }
@@ -99,6 +104,38 @@ pub fn decode_lookup(buf: &[u8]) -> Option<Lookup> {
         3 => Some(Lookup::Wait(Some(rest.to_vec()))),
         _ => None,
     }
+}
+
+pub fn encode_stats(s: &Stats) -> Vec<u8> {
+    [
+        s.hits,
+        s.misses,
+        s.waits,
+        s.stale,
+        s.fills,
+        s.refused,
+        s.evictions,
+    ]
+    .map(u64::to_le_bytes)
+    .concat()
+}
+
+pub fn decode_stats(buf: &[u8]) -> Option<Stats> {
+    let (counts, []) = buf.as_chunks() else {
+        return None;
+    };
+    let [hits, misses, waits, stale, fills, refused, evictions] = <[[u8; 8]; 7]>::try_from(counts)
+        .ok()?
+        .map(u64::from_le_bytes);
+    Some(Stats {
+        hits,
+        misses,
+        waits,
+        stale,
+        fills,
+        refused,
+        evictions,
+    })
 }
 
 fn put_key(out: &mut Vec<u8>, key: &[u8]) {
@@ -127,6 +164,7 @@ mod tests {
             Request::Delete(vec![k.clone(), vec![], v]),
             Request::Delete(vec![]),
             Request::Flush,
+            Request::Stats,
         ] {
             assert_eq!(Request::decode(&request.encode()), Some(request));
         }
@@ -138,6 +176,24 @@ mod tests {
         for garbage in [&[9][..], &[4, 0], &[&get[..], &[0]].concat(), &long_key] {
             assert_eq!(Request::decode(garbage), None, "{garbage:?}");
         }
+    }
+
+    /// Every count is different, so two that are swapped would show.
+    #[test]
+    fn stats_round_trip() {
+        let stats = Stats {
+            hits: 1,
+            misses: 2,
+            waits: 3,
+            stale: 4,
+            fills: 5,
+            refused: 6,
+            evictions: u64::MAX,
+        };
+        let buf = encode_stats(&stats);
+        assert_eq!(decode_stats(&buf), Some(stats));
+        assert_eq!(decode_stats(&buf[1..]), None);
+        assert_eq!(decode_stats(&buf[8..]), None);
     }
 
     #[test]

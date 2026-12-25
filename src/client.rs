@@ -1,7 +1,7 @@
 //! A connection to the cache server, one request at a time.
 
-use crate::cache::{Lookup, Token};
-use crate::proto::{Request, decode_lookup};
+use crate::cache::{Lookup, Stats, Token};
+use crate::proto::{Request, decode_lookup, decode_stats};
 use fl_server::frame;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -46,6 +46,11 @@ impl CacheClient {
 
     pub fn flush(&mut self) -> io::Result<()> {
         self.yes_or_no(&Request::Flush).map(drop)
+    }
+
+    pub fn stats(&mut self) -> io::Result<Stats> {
+        let answer = self.call(&Request::Stats)?;
+        decode_stats(&answer).ok_or_else(bad_answer)
     }
 
     fn yes_or_no(&mut self, request: &Request) -> io::Result<bool> {
