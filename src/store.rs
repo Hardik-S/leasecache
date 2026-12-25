@@ -17,6 +17,8 @@ pub struct Store {
     cache: CacheClient,
     /// How long to wait for someone else's fill before reading the database.
     pub patience: Duration,
+    /// How many reads went to the database.
+    pub db_reads: u64,
 }
 
 impl Store {
@@ -25,6 +27,7 @@ impl Store {
             db,
             cache,
             patience: Duration::from_millis(500),
+            db_reads: 0,
         }
     }
 
@@ -35,7 +38,7 @@ impl Store {
                 Some(Lookup::Hit(cached)) => return Ok(decode(&cached)),
                 Some(Lookup::Miss(token)) => return self.fetch(key, token),
                 Some(Lookup::Wait(_)) if Instant::now() < give_up => thread::sleep(POLL),
-                Some(Lookup::Wait(_)) | None => return self.db.get(key),
+                Some(Lookup::Wait(_)) | None => return self.read_db(key),
             }
         }
     }
@@ -71,9 +74,14 @@ impl Store {
     /// The read comes after the lease, which is what makes the fill safe: it
     /// sees every write whose delete came before the lease (L2).
     fn fetch(&mut self, key: &[u8], token: Token) -> io::Result<Option<Vec<u8>>> {
-        let value = self.db.get(key)?;
+        let value = self.read_db(key)?;
         let _ = self.cache.fill(key, token, &encode(value.as_deref()));
         Ok(value)
+    }
+
+    fn read_db(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        self.db_reads += 1;
+        self.db.get(key)
     }
 }
 

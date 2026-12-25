@@ -37,6 +37,8 @@ fn reads_are_cached_and_writes_are_seen() {
     assert_eq!(b.get(b"k").unwrap(), Some(b"v1".to_vec()));
     b.put(b"k", b"").unwrap();
     assert_eq!(a.get(b"k").unwrap(), Some(vec![]), "empty isn't absent");
+    // One for each value: None, "v1" and "".
+    assert_eq!((a.db_reads, b.db_reads), (2, 1));
     cache.stop();
     cluster.stop().unwrap();
 }
@@ -57,7 +59,9 @@ fn a_dead_lease_holder_is_waited_for_only_so_long() {
 
     let stale = store.get_maybe_stale(b"k").unwrap();
     assert_eq!(stale, (Some(b"old".to_vec()), true));
+    assert_eq!(store.db_reads, 1);
     assert_eq!(store.get(b"k").unwrap(), Some(b"new".to_vec()));
+    assert_eq!(store.db_reads, 2, "it ran out of patience");
     assert!(matches!(dead.get(b"k").unwrap(), Lookup::Wait(_)));
     cache.stop();
     cluster.stop().unwrap();
