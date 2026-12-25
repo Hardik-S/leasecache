@@ -91,6 +91,33 @@ fn the_cache_can_be_down() {
     cluster.stop().unwrap();
 }
 
+/// A cache that takes connections and never answers. Only the first read waits
+/// for it, but every write still tries to delete.
+#[test]
+fn a_hung_cache_is_left_alone_for_a_while() {
+    let cluster = Cluster::start("hung", 10_000).unwrap();
+    let hung = TcpListener::bind("127.0.0.1:0").unwrap();
+    hung.set_nonblocking(true).unwrap();
+    // A client connects again after each timeout, so this counts its tries.
+    let tries = || std::iter::from_fn(|| hung.accept().ok()).count();
+    let cache = CacheClient::new(hung.local_addr().unwrap());
+    let mut store = Store::new(cluster.client(), cache);
+    store.retry = Duration::from_secs(60);
+    for _ in 0..5 {
+        assert_eq!(store.get(b"k").unwrap(), None);
+        assert_eq!(store.get_maybe_stale(b"k").unwrap(), (None, false));
+    }
+    assert_eq!(tries(), 1);
+    store.put(b"k", b"v").unwrap();
+    store.put(b"k", b"w").unwrap();
+    assert_eq!(tries(), 2);
+
+    store.retry = Duration::ZERO;
+    assert_eq!(store.get(b"k").unwrap(), Some(b"w".to_vec()));
+    assert_eq!(tries(), 1, "asked again once the time is over");
+    cluster.stop().unwrap();
+}
+
 /// Steps the daemon until `key` is no longer cached.
 fn step_until_deleted(daemon: &mut Daemon, cache: &mut CacheClient, key: &[u8]) {
     let give_up = Instant::now() + Duration::from_secs(10);
