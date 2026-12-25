@@ -1,59 +1,15 @@
-//! The store client and the daemon on a real 3-node faultline cluster and a real cache
-//! server, all on loopback.
+//! The store client and the daemon on a real 3-node faultline cluster and a
+//! real cache server, all on loopback.
 
-use fl_server::client::Client;
-use fl_server::server as faultline;
 use fl_server::tail::Tail;
 use leasecache::cache::Lookup;
 use leasecache::client::CacheClient;
 use leasecache::daemon::Daemon;
+use leasecache::local::Cluster;
 use leasecache::server::{self, Config, Handle};
 use leasecache::store::Store;
-use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
+use std::net::TcpListener;
 use std::time::{Duration, Instant};
-
-struct Cluster {
-    nodes: Vec<faultline::Handle>,
-    addrs: Vec<SocketAddr>,
-    dir: PathBuf,
-}
-
-impl Cluster {
-    /// `name` keeps the files of tests that run at the same time apart.
-    fn start(name: &str, snap_every: u64) -> Cluster {
-        let dir = std::env::temp_dir().join(format!("leasecache-{name}-{}", std::process::id()));
-        let listeners: Vec<TcpListener> = (0..3)
-            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
-        let nodes = (0..3).zip(listeners).map(|(id, listener)| {
-            let cfg = faultline::Config {
-                id,
-                addrs: addrs.clone(),
-                dir: dir.join(id.to_string()),
-                snap_every,
-            };
-            faultline::spawn(cfg, listener).unwrap()
-        });
-        Cluster {
-            nodes: nodes.collect(),
-            addrs,
-            dir,
-        }
-    }
-
-    fn client(&self) -> Client {
-        Client::new(self.addrs.clone())
-    }
-
-    fn stop(self) {
-        for node in self.nodes {
-            node.stop().unwrap();
-        }
-        std::fs::remove_dir_all(self.dir).unwrap();
-    }
-}
 
 fn serve(addr: &str) -> Handle {
     let cfg = Config {
@@ -68,7 +24,7 @@ fn serve(addr: &str) -> Handle {
 /// a write is seen by the next read of any client.
 #[test]
 fn reads_are_cached_and_writes_are_seen() {
-    let cluster = Cluster::start("reads", 10_000);
+    let cluster = Cluster::start("reads", 10_000).unwrap();
     let cache = serve("127.0.0.1:0");
     let store = || Store::new(cluster.client(), CacheClient::new(cache.addr()));
     let (mut a, mut b) = (store(), store());
@@ -82,14 +38,14 @@ fn reads_are_cached_and_writes_are_seen() {
     b.put(b"k", b"").unwrap();
     assert_eq!(a.get(b"k").unwrap(), Some(vec![]), "empty isn't absent");
     cache.stop();
-    cluster.stop();
+    cluster.stop().unwrap();
 }
 
 /// A client that took the lease and died holds the others up for only as
 /// long as their patience lasts, or not at all if they take a stale value.
 #[test]
 fn a_dead_lease_holder_is_waited_for_only_so_long() {
-    let cluster = Cluster::start("holder", 10_000);
+    let cluster = Cluster::start("holder", 10_000).unwrap();
     let cache = serve("127.0.0.1:0");
     let mut store = Store::new(cluster.client(), CacheClient::new(cache.addr()));
     store.patience = Duration::from_millis(50);
@@ -104,13 +60,13 @@ fn a_dead_lease_holder_is_waited_for_only_so_long() {
     assert_eq!(store.get(b"k").unwrap(), Some(b"new".to_vec()));
     assert!(matches!(dead.get(b"k").unwrap(), Lookup::Wait(_)));
     cache.stop();
-    cluster.stop();
+    cluster.stop().unwrap();
 }
 
 /// With the cache gone, everything still works.
 #[test]
 fn the_cache_can_be_down() {
-    let cluster = Cluster::start("down", 10_000);
+    let cluster = Cluster::start("down", 10_000).unwrap();
     let cache = serve("127.0.0.1:0");
     let mut store = Store::new(cluster.client(), CacheClient::new(cache.addr()));
     store.put(b"k", b"v1").unwrap();
@@ -120,7 +76,7 @@ fn the_cache_can_be_down() {
     assert_eq!(store.get(b"k").unwrap(), Some(b"v2".to_vec()));
     let maybe_stale = store.get_maybe_stale(b"k").unwrap();
     assert_eq!(maybe_stale, (Some(b"v2".to_vec()), false));
-    cluster.stop();
+    cluster.stop().unwrap();
 }
 
 /// Steps the daemon until `key` is no longer cached.
@@ -140,11 +96,11 @@ fn step_until_deleted(daemon: &mut Daemon, cache: &mut CacheClient, key: &[u8]) 
 /// the delete comes once the cache is back.
 #[test]
 fn the_daemon_deletes_what_a_dead_writer_left() {
-    let cluster = Cluster::start("daemon", 10_000);
+    let cluster = Cluster::start("daemon", 10_000).unwrap();
     let cache = serve("127.0.0.1:0");
     let addr = cache.addr();
     let mut client = CacheClient::new(addr);
-    let mut daemon = Daemon::new(Tail::new(cluster.addrs.clone()), CacheClient::new(addr));
+    let mut daemon = Daemon::new(Tail::new(cluster.addrs().to_vec()), CacheClient::new(addr));
     let mut store = Store::new(cluster.client(), CacheClient::new(addr));
     store.put(b"k", b"v1").unwrap();
     store.get(b"k").unwrap();
@@ -166,14 +122,14 @@ fn the_daemon_deletes_what_a_dead_writer_left() {
     client.set(b"k", b"old").unwrap();
     step_until_deleted(&mut daemon, &mut client, b"k");
     cache.stop();
-    cluster.stop();
+    cluster.stop().unwrap();
 }
 
 /// With the start of the log gone, a key could have been written without the
 /// daemon knowing: one that no log entry names goes too.
 #[test]
 fn the_daemon_flushes_when_the_log_was_compacted() {
-    let cluster = Cluster::start("compacted", 5);
+    let cluster = Cluster::start("compacted", 5).unwrap();
     let cache = serve("127.0.0.1:0");
     let mut db = cluster.client();
     for i in 0..50u8 {
@@ -181,9 +137,9 @@ fn the_daemon_flushes_when_the_log_was_compacted() {
     }
     let mut client = CacheClient::new(cache.addr());
     client.set(b"other", b"v").unwrap();
-    let tail = Tail::new(cluster.addrs.clone());
+    let tail = Tail::new(cluster.addrs().to_vec());
     let mut daemon = Daemon::new(tail, CacheClient::new(cache.addr()));
     step_until_deleted(&mut daemon, &mut client, b"other");
     cache.stop();
-    cluster.stop();
+    cluster.stop().unwrap();
 }
