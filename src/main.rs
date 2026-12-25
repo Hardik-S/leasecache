@@ -4,6 +4,9 @@
 //! `leasecache follow --db HOST:PORT,HOST:PORT,... --cache HOST:PORT`: runs
 //! the invalidation daemon until killed, on the log of the faultline cluster
 //! that `--db` lists.
+//!
+//! `leasecache stats --cache HOST:PORT`: prints what that server has done
+//! since it started.
 
 use fl_server::tail::Tail;
 use leasecache::client::CacheClient;
@@ -17,7 +20,8 @@ use std::time::Duration;
 
 const USAGE: &str = "usage: leasecache serve --listen HOST:PORT \
     [--capacity-mb N] [--lease-ms N] [--stale-ms N]
-       leasecache follow --db HOST:PORT,HOST:PORT,... --cache HOST:PORT";
+       leasecache follow --db HOST:PORT,HOST:PORT,... --cache HOST:PORT
+       leasecache stats --cache HOST:PORT";
 
 /// How long the daemon waits when the log has nothing new. A value that a
 /// dead writer left stays cached for about this long.
@@ -31,6 +35,7 @@ fn main() {
     let done = match args.split_first() {
         Some((command, rest)) if command == "serve" => serve(&Flags(rest)),
         Some((command, rest)) if command == "follow" => follow(&Flags(rest)),
+        Some((command, rest)) if command == "stats" => stats(&Flags(rest)),
         _ => Err(USAGE.to_string()),
     };
     if let Err(e) = done {
@@ -112,4 +117,24 @@ fn follow(flags: &Flags) -> Result<(), String> {
             Err(_) => thread::sleep(RETRY),
         }
     }
+}
+
+fn stats(flags: &Flags) -> Result<(), String> {
+    flags.only(&["--cache"])?;
+    let addr: SocketAddr = flags.need("--cache")?;
+    let stats = CacheClient::new(addr)
+        .stats()
+        .map_err(|e| format!("{addr}: {e}"))?;
+    for (name, count) in [
+        ("hits", stats.hits),
+        ("misses", stats.misses),
+        ("waits", stats.waits),
+        ("stale", stats.stale),
+        ("fills", stats.fills),
+        ("refused", stats.refused),
+        ("evictions", stats.evictions),
+    ] {
+        println!("{name} {count}");
+    }
+    Ok(())
 }

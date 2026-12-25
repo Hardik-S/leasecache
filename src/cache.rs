@@ -23,6 +23,22 @@ pub enum Lookup {
     Wait(Option<Vec<u8>>),
 }
 
+/// What the cache has done since it started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub hits: u64,
+    /// Leases given: each is a client sent to the database.
+    pub misses: u64,
+    /// Clients told to wait, with nothing stale to offer them.
+    pub waits: u64,
+    /// Clients told to wait, and offered a stale value.
+    pub stale: u64,
+    pub fills: u64,
+    /// Fills whose lease was no longer the key's.
+    pub refused: u64,
+    pub evictions: u64,
+}
+
 #[derive(Clone)]
 enum State {
     Cached(Vec<u8>),
@@ -54,6 +70,7 @@ pub struct Cache {
     lease_time: Nanos,
     stale_time: Nanos,
     last_token: Token,
+    stats: Stats,
 }
 
 fn cost(key: &[u8], state: &State) -> usize {
@@ -82,23 +99,34 @@ impl Cache {
             lease_time,
             stale_time,
             last_token: first_token,
+            stats: Stats::default(),
         }
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
     }
 
     pub fn get(&mut self, now: Nanos, key: &[u8]) -> Lookup {
         if let Some(value) = self.touch(key) {
+            self.stats.hits += 1;
             return Lookup::Hit(value);
         }
         let stale = match self.state(key) {
             Some(State::Missing { stale, lease }) => {
                 let stale = stale.clone().filter(|(_, until)| now < *until);
                 if lease.is_some_and(|(_, until)| now < until) {
+                    match stale {
+                        Some(_) => self.stats.stale += 1,
+                        None => self.stats.waits += 1,
+                    }
                     return Lookup::Wait(stale.map(|(value, _)| value));
                 }
                 stale
             }
             _ => None,
         };
+        self.stats.misses += 1;
         self.last_token = self.last_token.wrapping_add(1);
         let lease = Some((self.last_token, now.saturating_add(self.lease_time)));
         self.put(key, State::Missing { stale, lease });
@@ -131,7 +159,10 @@ impl Cache {
             _ => false,
         };
         if current {
+            self.stats.fills += 1;
             self.set(key, value);
+        } else {
+            self.stats.refused += 1;
         }
         current
     }
@@ -187,6 +218,7 @@ impl Cache {
             let (_, oldest) = self.order.first_key_value().expect("bytes > 0");
             let oldest = oldest.clone();
             self.remove(&oldest);
+            self.stats.evictions += 1;
         }
         self.uses += 1;
         self.bytes += cost;
@@ -370,5 +402,35 @@ mod tests {
         assert_eq!(c.get(STALE, b"k"), Lookup::Wait(None));
         assert!(c.fill(b"k", token, b"v3".to_vec()));
         assert_eq!(c.get(STALE, b"k"), hit(b"v3"));
+    }
+
+    /// One of each, and a flush, which doesn't reset the counts.
+    #[test]
+    fn everything_is_counted() {
+        let mut c = cache(500);
+        let old = miss(&mut c, b"k"); // miss
+        c.get(0, b"k"); // wait
+        c.delete(0, b"k");
+        c.fill(b"k", old, b"v1".to_vec()); // refused
+        let new = miss(&mut c, b"k"); // miss
+        c.fill(b"k", new, b"v2".to_vec()); // fill
+        c.get(0, b"k"); // hit
+        c.delete(0, b"k");
+        miss(&mut c, b"k"); // miss
+        for _ in 0..4 {
+            c.get(0, b"k"); // stale
+        }
+        c.set(b"big", vec![0; 380]); // eviction
+        c.flush();
+        let expected = Stats {
+            hits: 1,
+            misses: 3,
+            waits: 1,
+            stale: 4,
+            fills: 1,
+            refused: 1,
+            evictions: 1,
+        };
+        assert_eq!(c.stats(), expected);
     }
 }

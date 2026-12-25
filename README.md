@@ -29,4 +29,6 @@ cargo build --release
 ./target/release/leasecache follow --db $DB --cache 127.0.0.1:7100 &
 ```
 
+`leasecache stats --cache 127.0.0.1:7100` prints its hits, misses, waits and so on.
+
 An application goes through `leasecache::store::Store`, which reads from the cache first and deletes from it on every write. The daemon covers for one that dies in between.

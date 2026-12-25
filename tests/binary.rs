@@ -39,7 +39,7 @@ fn serve(addr: &str) -> (Running, SocketAddr) {
 }
 
 #[test]
-fn serve_runs_a_cache() {
+fn serve_runs_a_cache_and_stats_reads_its_counts() {
     let (_server, addr) = serve("127.0.0.1:0");
     let mut client = CacheClient::new(addr);
     let Lookup::Miss(token) = client.get(b"k").unwrap() else {
@@ -47,6 +47,13 @@ fn serve_runs_a_cache() {
     };
     assert!(client.fill(b"k", token, b"v").unwrap());
     assert_eq!(client.get(b"k").unwrap(), Lookup::Hit(b"v".to_vec()));
+
+    let output = command(&["stats", "--cache", &addr.to_string()])
+        .output()
+        .unwrap();
+    let counts = String::from_utf8(output.stdout).unwrap();
+    let expected = "hits 1\nmisses 1\nwaits 0\nstale 0\nfills 1\nrefused 0\nevictions 0\n";
+    assert_eq!(counts, expected);
 }
 
 /// Each of these says what is wrong, rather than run with a default.
