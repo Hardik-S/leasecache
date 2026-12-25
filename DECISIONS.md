@@ -37,3 +37,10 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 ## L7. Evidence
 - Every interleaving of a few clients, writes and the daemon is run against the L1 claim, and the same check has to fail with plain sets instead of leases.
 - A herd experiment measures database reads and stale reads for a hot key, with and without leases.
+
+## L8. A get waits at the server, not by asking again (extends L3)
+- **A get says how long it will wait.** If someone else is fetching the key, the server holds the answer back until the key is filled, and gives every waiter that value.
+- **The value is new enough.** A fill is only taken if no delete came since its lease. So any write whose delete was done before the get began was also done before that lease was given, or the lease would be void, and the fetch saw it (L2).
+- **A delete wakes one waiter.** It voids the lease they all wait on, so one of them has to fetch. Waking them all would only have the rest go back to waiting.
+- **A lease that runs out wakes nobody.** The clients' waits are short (100 ms), and the first to ask again gets the new lease.
+- **Why not poll:** with nonstop writes a value is deleted again before a poll finds it, and the polls load the machine that has to answer the fetch ([docs/herd.md](docs/herd.md)).

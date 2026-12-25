@@ -26,7 +26,16 @@ impl CacheClient {
     }
 
     pub fn get(&mut self, key: &[u8]) -> io::Result<Lookup> {
-        let answer = self.call(&Request::Get(key.to_vec()))?;
+        self.get_waiting(key, Duration::ZERO)
+    }
+
+    /// Like `get`, but if someone else is fetching the key, the server holds
+    /// the answer back for up to `wait` and gives the value once it is there
+    /// (L8). `wait` is cut to half of `timeout`, so that a server that is
+    /// only waiting isn't taken for one that is down.
+    pub fn get_waiting(&mut self, key: &[u8], wait: Duration) -> io::Result<Lookup> {
+        let wait = wait.min(self.timeout / 2).as_millis() as u32;
+        let answer = self.call(&Request::Get(key.to_vec(), wait))?;
         decode_lookup(&answer).ok_or_else(bad_answer)
     }
 

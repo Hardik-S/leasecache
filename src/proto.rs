@@ -2,9 +2,10 @@
 //! each answer is one of faultline's frames (`len: u32 LE | payload`).
 //!
 //! Requests, with `key` as `len: u32 LE | bytes`:
-//! - `0 | key`: get. Answered with `0 | value`, `1 | token: u64 LE` for a
-//!   miss with a lease, `2` for wait, or `3 | value` for wait, with the
-//!   stale value.
+//! - `0 | wait: u32 LE | key`: get. Answered with `0 | value`, `1 | token:
+//!   u64 LE` for a miss with a lease, `2` for wait, or `3 | value` for wait,
+//!   with the stale value. The server holds back a wait for up to `wait`
+//!   milliseconds, in case the key is filled (L8).
 //! - `1 | token: u64 LE | key | value`: fill. Answered `1` if taken, or `0`.
 //! - `2 | key | value`: set. Answered `1`.
 //! - `3 | key*`: delete. Answered `1`.
@@ -18,7 +19,8 @@ use crate::cache::{Lookup, Stats, Token};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
-    Get(Vec<u8>),
+    /// The key, and for how many milliseconds a wait may be held back.
+    Get(Vec<u8>, u32),
     Fill(Vec<u8>, Token, Vec<u8>),
     Set(Vec<u8>, Vec<u8>),
     Delete(Vec<Vec<u8>>),
@@ -30,8 +32,9 @@ impl Request {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
-            Request::Get(key) => {
+            Request::Get(key, wait) => {
                 out.push(0);
+                out.extend_from_slice(&wait.to_le_bytes());
                 put_key(&mut out, key);
             }
             Request::Fill(key, token, value) => {
@@ -62,8 +65,10 @@ impl Request {
         let (tag, mut rest) = buf.split_first()?;
         match tag {
             0 => {
+                let (wait, mut rest) = rest.split_first_chunk()?;
                 let key = take_key(&mut rest)?;
-                rest.is_empty().then_some(Request::Get(key))
+                let wait = u32::from_le_bytes(*wait);
+                rest.is_empty().then_some(Request::Get(key, wait))
             }
             1 => {
                 let (token, mut rest) = rest.split_first_chunk()?;
@@ -158,7 +163,7 @@ mod tests {
     fn requests_round_trip_and_garbage_is_refused() {
         let (k, v) = (b"key".to_vec(), b"value".to_vec());
         for request in [
-            Request::Get(k.clone()),
+            Request::Get(k.clone(), 1 << 20),
             Request::Fill(k.clone(), 1 << 40, v.clone()),
             Request::Set(k.clone(), vec![]),
             Request::Delete(vec![k.clone(), vec![], v]),
@@ -168,7 +173,7 @@ mod tests {
         ] {
             assert_eq!(Request::decode(&request.encode()), Some(request));
         }
-        let get = Request::Get(k.clone()).encode();
+        let get = Request::Get(k.clone(), 0).encode();
         for cut in 0..get.len() {
             assert_eq!(Request::decode(&get[..cut]), None, "cut at {cut}");
         }
