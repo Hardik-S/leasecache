@@ -5,7 +5,7 @@ Memcache leases and log-driven invalidation, from *Scaling Memcache at Facebook*
 - **Leases** stop a slow client from caching a value that has since been overwritten, and stop every client that misses a hot key from hitting the database at once.
 - **An invalidation daemon** follows faultline's committed log, the way mcsqueal follows MySQL's, so a client that dies before its delete leaves nothing stale behind.
 
-> 64 clients read one key while another overwrites it every 50 ms. After each write, 25 of them go to the database with plain sets, and 1 with leases. With nonstop writes, 2–6% of reads with plain sets are stale and don't know it, and none are with leases. See [docs/herd.md](docs/herd.md), including where leases are slower.
+> 64 clients read one key while another overwrites it every 50 ms. After each write, about 20 of them go to the database with plain sets, and 1 with leases. With nonstop writes, up to 8% of a run's reads with plain sets are stale and don't know it, and none are with leases. See [docs/herd.md](docs/herd.md), including where leases are slower.
 
 **Status:** the cache, its TCP server, the client and the daemon work, tested against a 3-node cluster on loopback. The design is in [DECISIONS.md](DECISIONS.md).
 

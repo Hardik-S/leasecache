@@ -5,11 +5,11 @@ use crate::cache::{Lookup, Token};
 use crate::client::CacheClient;
 use fl_server::client::Client;
 use std::io;
-use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long to wait before asking again for a key someone else is fetching.
-const POLL: Duration = Duration::from_millis(2);
+/// How long the cache server may hold a get back at a time (L8). Between two
+/// of these, a client notices that a lease has run out.
+const WAIT: Duration = Duration::from_millis(100);
 
 /// The cache only ever makes this faster: none of its errors are returned.
 pub struct Store {
@@ -34,10 +34,11 @@ impl Store {
     pub fn get(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let give_up = Instant::now() + self.patience;
         loop {
-            match self.lookup(key) {
+            let left = give_up.saturating_duration_since(Instant::now());
+            match self.lookup(key, left.min(WAIT)) {
                 Some(Lookup::Hit(cached)) => return Ok(decode(&cached)),
                 Some(Lookup::Miss(token)) => return self.fetch(key, token),
-                Some(Lookup::Wait(_)) if Instant::now() < give_up => thread::sleep(POLL),
+                Some(Lookup::Wait(_)) if Instant::now() < give_up => {}
                 Some(Lookup::Wait(_)) | None => return self.read_db(key),
             }
         }
@@ -47,7 +48,7 @@ impl Store {
     /// value from before the last write, if that is still around. The bool
     /// says whether it did (L4).
     pub fn get_maybe_stale(&mut self, key: &[u8]) -> io::Result<(Option<Vec<u8>>, bool)> {
-        match self.lookup(key) {
+        match self.lookup(key, Duration::ZERO) {
             Some(Lookup::Hit(cached)) => Ok((decode(&cached), false)),
             Some(Lookup::Miss(token)) => Ok((self.fetch(key, token)?, false)),
             Some(Lookup::Wait(Some(stale))) => Ok((decode(&stale), true)),
@@ -67,8 +68,8 @@ impl Store {
     /// `None` if the cache can't be asked.
     // ponytail: a cache that hangs costs every read a timeout; skip it for a
     // while after an error if that ever matters.
-    fn lookup(&mut self, key: &[u8]) -> Option<Lookup> {
-        self.cache.get(key).ok()
+    fn lookup(&mut self, key: &[u8], wait: Duration) -> Option<Lookup> {
+        self.cache.get_waiting(key, wait).ok()
     }
 
     /// The read comes after the lease, which is what makes the fill safe: it

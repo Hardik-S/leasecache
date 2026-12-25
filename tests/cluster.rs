@@ -20,13 +20,21 @@ fn serve(addr: &str) -> Handle {
     server::spawn(&cfg, TcpListener::bind(addr).unwrap()).unwrap()
 }
 
+/// A client that doesn't take a slow machine for a dead cache. A store that
+/// does reads the database instead, which is right but not what is tested.
+fn patient(cache: &Handle) -> CacheClient {
+    let mut client = CacheClient::new(cache.addr());
+    client.timeout = Duration::from_secs(10);
+    client
+}
+
 /// Reads come from the cache once they were read, absent keys included, and
 /// a write is seen by the next read of any client.
 #[test]
 fn reads_are_cached_and_writes_are_seen() {
     let cluster = Cluster::start("reads", 10_000).unwrap();
     let cache = serve("127.0.0.1:0");
-    let store = || Store::new(cluster.client(), CacheClient::new(cache.addr()));
+    let store = || Store::new(cluster.client(), patient(&cache));
     let (mut a, mut b) = (store(), store());
     assert_eq!(a.get(b"k").unwrap(), None);
     // Written behind the cache's back, so the cache is where None is from.
@@ -49,7 +57,7 @@ fn reads_are_cached_and_writes_are_seen() {
 fn a_dead_lease_holder_is_waited_for_only_so_long() {
     let cluster = Cluster::start("holder", 10_000).unwrap();
     let cache = serve("127.0.0.1:0");
-    let mut store = Store::new(cluster.client(), CacheClient::new(cache.addr()));
+    let mut store = Store::new(cluster.client(), patient(&cache));
     store.patience = Duration::from_millis(50);
     store.put(b"k", b"old").unwrap();
     store.get(b"k").unwrap();
