@@ -17,6 +17,9 @@ pub struct Store {
     cache: CacheClient,
     /// How long to wait for someone else's fill before reading the database.
     pub patience: Duration,
+    /// How long reads leave the cache alone after it failed (L9).
+    pub retry: Duration,
+    failed: Option<Instant>,
     /// How many reads went to the database.
     pub db_reads: u64,
 }
@@ -27,6 +30,8 @@ impl Store {
             db,
             cache,
             patience: Duration::from_millis(500),
+            retry: Duration::from_secs(1),
+            failed: None,
             db_reads: 0,
         }
     }
@@ -61,22 +66,33 @@ impl Store {
     /// dies first, the daemon still does it (L5).
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
         let written = self.db.put(key, value);
-        let _ = self.cache.delete(vec![key.to_vec()]);
+        let deleted = self.cache.delete(vec![key.to_vec()]);
+        self.answer(deleted);
         written
     }
 
-    /// `None` if the cache can't be asked.
-    // ponytail: a cache that hangs costs every read a timeout; skip it for a
-    // while after an error if that ever matters.
+    /// `None` if the cache can't be asked, or failed a moment ago: one that
+    /// hangs would otherwise cost every read a timeout.
     fn lookup(&mut self, key: &[u8], wait: Duration) -> Option<Lookup> {
-        self.cache.get_waiting(key, wait).ok()
+        if self.failed.is_some_and(|at| at.elapsed() < self.retry) {
+            return None;
+        }
+        let found = self.cache.get_waiting(key, wait);
+        self.answer(found)
+    }
+
+    /// Takes note if the cache failed.
+    fn answer<T>(&mut self, result: io::Result<T>) -> Option<T> {
+        self.failed = result.is_err().then(Instant::now);
+        result.ok()
     }
 
     /// The read comes after the lease, which is what makes the fill safe: it
     /// sees every write whose delete came before the lease (L2).
     fn fetch(&mut self, key: &[u8], token: Token) -> io::Result<Option<Vec<u8>>> {
         let value = self.read_db(key)?;
-        let _ = self.cache.fill(key, token, &encode(value.as_deref()));
+        let filled = self.cache.fill(key, token, &encode(value.as_deref()));
+        self.answer(filled);
         Ok(value)
     }
 

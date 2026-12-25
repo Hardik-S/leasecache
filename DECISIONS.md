@@ -44,3 +44,8 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 - **A delete wakes one waiter.** It voids the lease they all wait on, so one of them has to fetch. Waking them all would only have the rest go back to waiting.
 - **A lease that runs out wakes nobody.** The clients' waits are short (100 ms), and the first to ask again gets the new lease.
 - **Why not poll:** with nonstop writes a value is deleted again before a poll finds it, and the polls load the machine that has to answer the fetch ([docs/herd.md](docs/herd.md)).
+
+## L9. A cache that fails is left alone for a second (extends L2)
+- **After an error, a store's reads go straight to the database for 1 s.** A cache that hangs costs a timeout (200 ms) each time it is asked, and without this every read would pay it.
+- **Writes still try to delete the key every time.** Other clients may be reading from that cache. So writes stay slow while it hangs.
+- **What it costs:** the database gets these reads, with no lease to hold back a herd, and one slow answer is enough to start it. The paper sends them to spare cache servers, the gutter, which is out of scope here (L1).
