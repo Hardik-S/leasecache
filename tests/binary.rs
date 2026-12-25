@@ -74,6 +74,8 @@ fn bad_flags_are_refused() {
 fn follow_deletes_what_was_written() {
     let cluster = Cluster::start("follow", 10_000).unwrap();
     let mut db = cluster.client();
+    // Something to delete, or the daemon has no use for the cache yet.
+    db.put(b"other", b"v").unwrap();
     let (server, addr) = serve("127.0.0.1:0");
     drop(server);
     let nodes: Vec<String> = cluster.addrs().iter().map(SocketAddr::to_string).collect();
