@@ -2,9 +2,12 @@
 
 use leasecache::cache::Lookup;
 use leasecache::client::CacheClient;
+use leasecache::local::Cluster;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Killed when dropped, so a failed test leaves nothing running.
 struct Running(Child);
@@ -22,9 +25,9 @@ fn command(args: &[&str]) -> Command {
     command
 }
 
-/// A cache server on a port the system picks.
-fn serve() -> (Running, SocketAddr) {
-    let mut server = command(&["serve", "--listen", "127.0.0.1:0", "--lease-ms", "60000"])
+/// A cache server on `addr`. With port 0, the system picks one.
+fn serve(addr: &str) -> (Running, SocketAddr) {
+    let mut server = command(&["serve", "--listen", addr, "--lease-ms", "60000"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -37,7 +40,7 @@ fn serve() -> (Running, SocketAddr) {
 
 #[test]
 fn serve_runs_a_cache() {
-    let (_server, addr) = serve();
+    let (_server, addr) = serve("127.0.0.1:0");
     let mut client = CacheClient::new(addr);
     let Lookup::Miss(token) = client.get(b"k").unwrap() else {
         panic!("the cache is empty");
@@ -63,4 +66,34 @@ fn bad_flags_are_refused() {
     let output = command(&["serve"]).output().unwrap();
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("missing --listen"), "{error}");
+}
+
+/// The daemon starts while the cache is down, says so once, and deletes what
+/// is written after the cache comes up.
+#[test]
+fn follow_deletes_what_was_written() {
+    let cluster = Cluster::start("follow", 10_000).unwrap();
+    let mut db = cluster.client();
+    let (server, addr) = serve("127.0.0.1:0");
+    drop(server);
+    let nodes: Vec<String> = cluster.addrs().iter().map(SocketAddr::to_string).collect();
+    let (nodes, cache) = (nodes.join(","), addr.to_string());
+    let args = ["follow", "--db", &nodes, "--cache", &cache];
+    let mut daemon = command(&args).stderr(Stdio::piped()).spawn().unwrap();
+    let mut log = BufReader::new(daemon.stderr.take().unwrap()).lines();
+    let _daemon = Running(daemon);
+    let failed = log.next().unwrap().unwrap();
+    assert!(failed.ends_with("trying again"), "{failed}");
+
+    let (_server, _) = serve(&cache);
+    let mut client = CacheClient::new(addr);
+    assert_eq!(log.next().unwrap().unwrap(), "leasecache: following again");
+    client.set(b"k", b"old").unwrap();
+    db.put(b"k", b"new").unwrap();
+    let give_up = Instant::now() + Duration::from_secs(10);
+    while matches!(client.get(b"k").unwrap(), Lookup::Hit(_)) {
+        assert!(Instant::now() < give_up, "still cached");
+        thread::sleep(Duration::from_millis(5));
+    }
+    cluster.stop().unwrap();
 }

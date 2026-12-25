@@ -1,19 +1,36 @@
 //! `leasecache serve --listen HOST:PORT [--capacity-mb N] [--lease-ms N]
 //! [--stale-ms N]`: runs a cache server until killed.
+//!
+//! `leasecache follow --db HOST:PORT,HOST:PORT,... --cache HOST:PORT`: runs
+//! the invalidation daemon until killed, on the log of the faultline cluster
+//! that `--db` lists.
 
+use fl_server::tail::Tail;
+use leasecache::client::CacheClient;
+use leasecache::daemon::Daemon;
 use leasecache::server::{self, Config};
 use std::fmt::Display;
 use std::net::{SocketAddr, TcpListener};
 use std::str::FromStr;
+use std::thread;
 use std::time::Duration;
 
 const USAGE: &str = "usage: leasecache serve --listen HOST:PORT \
-    [--capacity-mb N] [--lease-ms N] [--stale-ms N]";
+    [--capacity-mb N] [--lease-ms N] [--stale-ms N]
+       leasecache follow --db HOST:PORT,HOST:PORT,... --cache HOST:PORT";
+
+/// How long the daemon waits when the log has nothing new. A value that a
+/// dead writer left stays cached for about this long.
+const IDLE: Duration = Duration::from_millis(5);
+/// How long it waits after an error, so a cache or a database that is down
+/// isn't asked in a tight loop.
+const RETRY: Duration = Duration::from_millis(100);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let done = match args.split_first() {
         Some((command, rest)) if command == "serve" => serve(&Flags(rest)),
+        Some((command, rest)) if command == "follow" => follow(&Flags(rest)),
         _ => Err(USAGE.to_string()),
     };
     if let Err(e) = done {
@@ -68,4 +85,31 @@ fn serve(flags: &Flags) -> Result<(), String> {
     println!("serving on {}", server.addr());
     server.wait();
     Ok(())
+}
+
+fn follow(flags: &Flags) -> Result<(), String> {
+    flags.only(&["--db", "--cache"])?;
+    let db = flags
+        .need::<String>("--db")?
+        .split(',')
+        .map(|addr| addr.parse().map_err(|e| format!("--db {addr}: {e}")))
+        .collect::<Result<Vec<SocketAddr>, _>>()?;
+    let cache = CacheClient::new(flags.need("--cache")?);
+    let mut daemon = Daemon::new(Tail::new(db), cache);
+    let mut failing = false;
+    loop {
+        let step = daemon.step();
+        // Once per outage, not once per try.
+        match &step {
+            Err(e) if !failing => eprintln!("leasecache: {e}; trying again"),
+            Ok(_) if failing => eprintln!("leasecache: following again"),
+            _ => {}
+        }
+        failing = step.is_err();
+        match step {
+            Ok(true) => {}
+            Ok(false) => thread::sleep(IDLE),
+            Err(_) => thread::sleep(RETRY),
+        }
+    }
 }
