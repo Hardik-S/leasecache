@@ -1,6 +1,7 @@
 //! The store client and the daemon on a real 3-node faultline cluster and a
 //! real cache server, all on loopback.
 
+use fl_kv::Op;
 use fl_server::tail::Tail;
 use leasecache::cache::Lookup;
 use leasecache::client::CacheClient;
@@ -47,6 +48,69 @@ fn reads_are_cached_and_writes_are_seen() {
     assert_eq!(a.get(b"k").unwrap(), Some(vec![]), "empty isn't absent");
     // One for each value: None, "v1" and "".
     assert_eq!((a.db_reads, b.db_reads), (2, 1));
+    cache.stop();
+    cluster.stop().unwrap();
+}
+
+/// A deleted key reads as absent at once, and that is cached too.
+#[test]
+fn a_delete_is_seen() {
+    let cluster = Cluster::start("delete", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let store = || Store::new(cluster.client(), patient(&cache));
+    let (mut a, mut b) = (store(), store());
+    a.put(b"k", b"v").unwrap();
+    assert_eq!(b.get(b"k").unwrap(), Some(b"v".to_vec()));
+    a.delete(b"k").unwrap();
+    assert_eq!(b.get(b"k").unwrap(), None);
+    assert_eq!(a.get(b"k").unwrap(), None);
+    assert_eq!((a.db_reads, b.db_reads), (0, 2));
+    cache.stop();
+    cluster.stop().unwrap();
+}
+
+/// A cas that expects a stale cached value fails, and the next read then gets
+/// the current one, without a daemon. Otherwise a retry loop would never end.
+#[test]
+fn a_failed_cas_removes_the_stale_value_it_came_from() {
+    let cluster = Cluster::start("cas", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let mut store = Store::new(cluster.client(), patient(&cache));
+    assert!(store.cas(b"k", None, Some(b"v1")).unwrap(), "creates");
+    assert_eq!(store.get(b"k").unwrap(), Some(b"v1".to_vec()));
+    cluster.client().put(b"k", b"v2").unwrap(); // and no delete
+    let stale = store.get(b"k").unwrap();
+    assert_eq!(stale, Some(b"v1".to_vec()));
+
+    assert!(!store.cas(b"k", stale.as_deref(), Some(b"v3")).unwrap());
+    let current = store.get(b"k").unwrap();
+    assert_eq!(current, Some(b"v2".to_vec()));
+    assert!(store.cas(b"k", current.as_deref(), Some(b"v3")).unwrap());
+    assert_eq!(store.get(b"k").unwrap(), Some(b"v3".to_vec()));
+    assert!(store.cas(b"k", Some(b"v3"), None).unwrap(), "deletes");
+    assert_eq!(store.get(b"k").unwrap(), None);
+    cache.stop();
+    cluster.stop().unwrap();
+}
+
+/// The daemon covers a dead writer's delete and cas as it does its put.
+#[test]
+fn the_daemon_follows_every_kind_of_write() {
+    let cluster = Cluster::start("kinds", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let mut client = patient(&cache);
+    let mut daemon = Daemon::new(Tail::new(cluster.addrs().to_vec()), patient(&cache));
+    let cas = Op::Cas {
+        key: b"k".to_vec(),
+        expect: None,
+        new: Some(b"v".to_vec()),
+    };
+    for write in [cas, Op::Delete(b"k".to_vec())] {
+        client.set(b"k", b"old").unwrap();
+        cluster.client().call(write).unwrap();
+        step_until_deleted(&mut daemon, &mut client, b"k");
+        while daemon.step().unwrap() {} // nothing left for the next round
+    }
     cache.stop();
     cluster.stop().unwrap();
 }

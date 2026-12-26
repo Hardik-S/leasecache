@@ -3,6 +3,7 @@
 
 use crate::cache::{Lookup, Token};
 use crate::client::CacheClient;
+use fl_kv::{Op, Reply};
 use fl_server::client::Client;
 use std::io;
 use std::time::{Duration, Instant};
@@ -61,12 +62,47 @@ impl Store {
         }
     }
 
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
+        self.write(Op::Put(key.to_vec(), value.to_vec())).map(drop)
+    }
+
+    pub fn delete(&mut self, key: &[u8]) -> io::Result<()> {
+        self.write(Op::Delete(key.to_vec())).map(drop)
+    }
+
+    /// Sets `key` to `new` if it holds `expect`, and says whether it did.
+    /// `None` is an absent key, on either side.
+    ///
+    /// `expect` may come from a cached read: the database compares it. If it
+    /// was stale, the cas fails and takes the stale value out of the cache,
+    /// so reading again and retrying gets somewhere (L10).
+    pub fn cas(
+        &mut self,
+        key: &[u8],
+        expect: Option<&[u8]>,
+        new: Option<&[u8]>,
+    ) -> io::Result<bool> {
+        let op = Op::Cas {
+            key: key.to_vec(),
+            expect: expect.map(<[u8]>::to_vec),
+            new: new.map(<[u8]>::to_vec),
+        };
+        match self.write(op)? {
+            Reply::Cas(matched) => Ok(matched),
+            reply => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the database answered a cas with {reply:?}"),
+            )),
+        }
+    }
+
     /// After an error the write may or may not have taken effect, so the key
     /// is deleted from the cache either way. If that fails, or this process
     /// dies first, the daemon still does it (L5).
-    pub fn put(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
-        let written = self.db.put(key, value);
-        let deleted = self.cache.delete(vec![key.to_vec()]);
+    fn write(&mut self, op: Op) -> io::Result<Reply> {
+        let key = op.key().to_vec();
+        let written = self.db.call(op);
+        let deleted = self.cache.delete(vec![key]);
         self.answer(deleted);
         written
     }

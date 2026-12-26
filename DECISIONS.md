@@ -49,3 +49,8 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 - **After an error, a store's reads go straight to the database for 1 s.** A cache that hangs costs a timeout (200 ms) each time it is asked, and without this every read would pay it.
 - **Writes still try to delete the key every time.** Other clients may be reading from that cache. So writes stay slow while it hangs.
 - **What it costs:** the database gets these reads, with no lease to hold back a herd, and one slow answer is enough to start it. The paper sends them to spare cache servers, the gutter, which is out of scope here (L1).
+
+## L10. Every write goes to the database, then deletes the key (extends L2)
+- **Put, delete and cas share one path,** and the delete is sent whatever the database answered. After an error nobody knows whether the write took effect.
+- **A cas that didn't match deletes too.** It changed nothing, but the value it expected usually came from the cache. If that was stale, a client that reads again and retries would get it again. This costs a miss when the value was fresh and another writer simply came first; that writer deletes the key anyway.
+- **A cas may expect a stale value safely.** The database compares, so the worst case is a failed cas, never a lost update.
