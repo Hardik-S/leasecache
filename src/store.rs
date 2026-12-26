@@ -70,6 +70,32 @@ impl Store {
         self.write(Op::Delete(key.to_vec())).map(drop)
     }
 
+    /// Sets `key` to `new` if it holds `expect`, and says whether it did.
+    /// `None` is an absent key, on either side.
+    ///
+    /// `expect` may come from a cached read: the database compares it. If it
+    /// was stale, the cas fails and takes the stale value out of the cache,
+    /// so reading again and retrying gets somewhere (L10).
+    pub fn cas(
+        &mut self,
+        key: &[u8],
+        expect: Option<&[u8]>,
+        new: Option<&[u8]>,
+    ) -> io::Result<bool> {
+        let op = Op::Cas {
+            key: key.to_vec(),
+            expect: expect.map(<[u8]>::to_vec),
+            new: new.map(<[u8]>::to_vec),
+        };
+        match self.write(op)? {
+            Reply::Cas(matched) => Ok(matched),
+            reply => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the database answered a cas with {reply:?}"),
+            )),
+        }
+    }
+
     /// After an error the write may or may not have taken effect, so the key
     /// is deleted from the cache either way. If that fails, or this process
     /// dies first, the daemon still does it (L5).
