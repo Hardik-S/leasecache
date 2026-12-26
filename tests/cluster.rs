@@ -51,6 +51,23 @@ fn reads_are_cached_and_writes_are_seen() {
     cluster.stop().unwrap();
 }
 
+/// A deleted key reads as absent at once, and that is cached too.
+#[test]
+fn a_delete_is_seen() {
+    let cluster = Cluster::start("delete", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let store = || Store::new(cluster.client(), patient(&cache));
+    let (mut a, mut b) = (store(), store());
+    a.put(b"k", b"v").unwrap();
+    assert_eq!(b.get(b"k").unwrap(), Some(b"v".to_vec()));
+    a.delete(b"k").unwrap();
+    assert_eq!(b.get(b"k").unwrap(), None);
+    assert_eq!(a.get(b"k").unwrap(), None);
+    assert_eq!((a.db_reads, b.db_reads), (0, 2));
+    cache.stop();
+    cluster.stop().unwrap();
+}
+
 /// A client that took the lease and died holds the others up for only as
 /// long as their patience lasts, or not at all if they take a stale value.
 #[test]
