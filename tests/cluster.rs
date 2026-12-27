@@ -246,3 +246,34 @@ fn the_daemon_flushes_when_the_log_was_compacted() {
     cache.stop();
     cluster.stop().unwrap();
 }
+
+/// A daemon that is replaced doesn't cost the cache its values, though the
+/// start of the log is gone. The new one still deletes what was written while
+/// no daemon ran.
+#[test]
+fn a_new_daemon_goes_on_where_the_last_one_stopped() {
+    let cluster = Cluster::start("resume", 50).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let mut db = cluster.client();
+    for i in 0..60u8 {
+        db.put(b"written", &[i]).unwrap();
+    }
+    let mut client = patient(&cache);
+    let daemon = || Daemon::new(Tail::new(cluster.addrs().to_vec()), patient(&cache));
+    let mut first = daemon();
+    let give_up = Instant::now() + Duration::from_secs(10);
+    // The 60 writes, and at least the entry that opened their session.
+    while client.followed().unwrap() < 61 {
+        assert!(Instant::now() < give_up, "never caught up");
+        let _ = first.step(); // a node may not know a leader yet
+    }
+    drop(first);
+    client.set(b"other", b"v").unwrap();
+    client.set(b"k", b"old").unwrap();
+    db.put(b"k", b"new").unwrap();
+
+    step_until_deleted(&mut daemon(), &mut client, b"k");
+    assert_eq!(client.get(b"other").unwrap(), Lookup::Hit(b"v".to_vec()));
+    cache.stop();
+    cluster.stop().unwrap();
+}

@@ -15,18 +15,18 @@ pub const IDLE: Duration = Duration::from_millis(5);
 pub struct Daemon {
     tail: Tail,
     cache: CacheClient,
-    /// Every key written up to this log index has been deleted.
-    done: u64,
+    /// Every key written up to this log index has been deleted. `None` until
+    /// the cache has said where to go on from.
+    done: Option<u64>,
 }
 
 impl Daemon {
-    /// Starts from the oldest log entry, as nobody knows which deletes the
-    /// cache has had. Deleting a key too often only costs a miss.
+    /// Goes on from where the cache was last brought up to (L11).
     pub fn new(tail: Tail, cache: CacheClient) -> Daemon {
         Daemon {
             tail,
             cache,
-            done: 0,
+            done: None,
         }
     }
 
@@ -34,21 +34,25 @@ impl Daemon {
     /// the caller knows to wait a little if not. After an error the same
     /// batch comes again on the next call.
     pub fn step(&mut self) -> io::Result<bool> {
-        let upto = match self.tail.poll(self.done)? {
+        let done = match self.done {
+            Some(done) => done,
+            None => *self.done.insert(self.cache.followed()?),
+        };
+        let upto = match self.tail.poll(done)? {
             Changes::Keys { upto, keys } => {
-                if !keys.is_empty() {
-                    self.cache.delete(keys)?;
+                if upto > done {
+                    self.cache.follow(upto, keys)?;
                 }
                 upto
             }
             // Which keys were written is lost, so all of them may have been.
             Changes::Compacted { upto } => {
                 self.cache.flush()?;
+                self.cache.follow(upto, vec![])?;
                 upto
             }
         };
-        let moved = upto > self.done;
-        self.done = upto;
-        Ok(moved)
+        self.done = Some(upto);
+        Ok(upto > done)
     }
 }
