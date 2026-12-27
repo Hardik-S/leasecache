@@ -10,7 +10,7 @@
 
 use fl_server::tail::Tail;
 use leasecache::client::CacheClient;
-use leasecache::daemon::Daemon;
+use leasecache::daemon::{Daemon, IDLE};
 use leasecache::server::{self, Config};
 use std::fmt::Display;
 use std::net::{SocketAddr, TcpListener};
@@ -23,10 +23,7 @@ const USAGE: &str = "usage: leasecache serve --listen HOST:PORT \
        leasecache follow --db HOST:PORT,HOST:PORT,... --cache HOST:PORT
        leasecache stats --cache HOST:PORT";
 
-/// How long the daemon waits when the log has nothing new. A value that a
-/// dead writer left stays cached for about this long.
-const IDLE: Duration = Duration::from_millis(5);
-/// How long it waits after an error, so a cache or a database that is down
+/// How long the daemon waits after an error, so a cache or a database that is down
 /// isn't asked in a tight loop.
 const RETRY: Duration = Duration::from_millis(100);
 
