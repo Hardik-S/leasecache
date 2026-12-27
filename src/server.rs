@@ -150,12 +150,12 @@ impl Shared {
                 return vec![u8::from(inner.fill(&key, token, value))];
             }
             Request::Set(key, value) => inner.cache.set(&key, value),
-            Request::Delete(keys) => {
-                for key in keys {
-                    inner.cache.delete(now, &key);
-                    inner.wake_one(&key);
-                }
+            Request::Delete(keys) => inner.delete(now, &keys),
+            Request::Follow(upto, keys) => {
+                inner.delete(now, &keys);
+                inner.cache.follow(upto);
             }
+            Request::Followed => return inner.cache.followed().to_le_bytes().to_vec(),
             Request::Flush => {
                 inner.cache.flush();
                 for waiter in inner.waiting.drain().flat_map(|(_, waiters)| waiters) {
@@ -205,6 +205,13 @@ impl Inner {
             }
         }
         taken
+    }
+
+    fn delete(&mut self, now: Nanos, keys: &[Vec<u8>]) {
+        for key in keys {
+            self.cache.delete(now, key);
+            self.wake_one(key);
+        }
     }
 
     /// After a delete nobody holds the lease, so one of those who wait has

@@ -54,3 +54,10 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 - **Put, delete and cas share one path,** and the delete is sent whatever the database answered. After an error nobody knows whether the write took effect.
 - **A cas that didn't match deletes too.** It changed nothing, but the value it expected usually came from the cache. If that was stale, a client that reads again and retries would get it again. This costs a miss when the value was fresh and another writer simply came first; that writer deletes the key anyway.
 - **A cas may expect a stale value safely.** The database compares, so the worst case is a failed cas, never a lost update.
+
+## L11. The cache keeps the daemon's place in the log (replaces L5's "starts from the oldest entry")
+- **The place says which deletes this cache has had,** so it is stored there and moves in the same request as the deletes. A new daemon asks for it and goes on. One that started from the oldest entry would flush the whole cache whenever that entry was compacted away.
+- **A cache that restarts loses its values and its place together.** The place is 0 until the running daemon sends its next deletes. Skipping ahead then is safe: the cache was empty, and whatever was filled since was read after its lease, so it includes every write from before the restart (L2).
+- **It only goes forward.** With two daemons, the one behind repeats deletes and can't pull the place back.
+- **Rejected: a file next to the daemon.** It would outlive a cache restart, need its own fsync, and tie the daemon to one machine.
+- **The cost:** the place means something only for the log it came from. Put a new, empty database behind a cache and nothing is deleted until its log is that long. Restart the cache along with it.
