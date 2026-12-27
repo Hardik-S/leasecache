@@ -53,6 +53,19 @@ impl CacheClient {
         self.yes_or_no(&Request::Delete(keys)).map(drop)
     }
 
+    /// Deletes the keys that the database's log says were written up to index
+    /// `upto`, and has the cache remember that it got that far.
+    pub fn follow(&mut self, upto: u64, keys: Vec<Vec<u8>>) -> io::Result<()> {
+        self.yes_or_no(&Request::Follow(upto, keys)).map(drop)
+    }
+
+    /// Up to which index of the log the cache has had the deletes.
+    pub fn followed(&mut self) -> io::Result<u64> {
+        let answer = self.call(&Request::Followed)?;
+        let index = answer.try_into().map_err(|_| bad_answer())?;
+        Ok(u64::from_le_bytes(index))
+    }
+
     pub fn flush(&mut self) -> io::Result<()> {
         self.yes_or_no(&Request::Flush).map(drop)
     }

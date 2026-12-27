@@ -76,3 +76,24 @@ fn a_restart_voids_leases_and_clients_reconnect() {
     assert!(c.fill(b"k", new, b"new").unwrap());
     server.stop();
 }
+
+/// The cache keeps the furthest index any daemon got to, for as long as it
+/// keeps its values: a flush leaves it, a restart doesn't.
+#[test]
+fn the_cache_remembers_how_far_the_log_was_followed() {
+    let server = serve("127.0.0.1:0");
+    let addr = server.addr();
+    let mut c = CacheClient::new(addr);
+    assert_eq!(c.followed().unwrap(), 0);
+    c.set(b"k", b"v").unwrap();
+    c.follow(7, vec![b"k".to_vec()]).unwrap();
+    assert!(!matches!(c.get(b"k").unwrap(), Lookup::Hit(_)));
+    c.follow(5, vec![]).unwrap(); // a second daemon, behind the first
+    c.flush().unwrap();
+    assert_eq!(c.followed().unwrap(), 7);
+    server.stop();
+    assert!(c.followed().is_err());
+    let server = serve(&addr.to_string());
+    assert_eq!(c.followed().unwrap(), 0);
+    server.stop();
+}

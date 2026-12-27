@@ -12,6 +12,9 @@
 //! - `4`: flush. Answered `1`.
 //! - `5`: stats. Answered with the seven counts, each a `u64 LE`, in the order
 //!   `Stats` declares them.
+//! - `6 | upto: u64 LE | key*`: the daemon's delete, of the keys written up to
+//!   that index of the database's log. Answered `1`.
+//! - `7`: up to which index the log was followed. Answered with a `u64 LE`.
 //!
 //! The server hangs up on anything else.
 
@@ -26,6 +29,8 @@ pub enum Request {
     Delete(Vec<Vec<u8>>),
     Flush,
     Stats,
+    Follow(u64, Vec<Vec<u8>>),
+    Followed,
 }
 
 impl Request {
@@ -56,6 +61,14 @@ impl Request {
             }
             Request::Flush => out.push(4),
             Request::Stats => out.push(5),
+            Request::Follow(upto, keys) => {
+                out.push(6);
+                out.extend_from_slice(&upto.to_le_bytes());
+                for key in keys {
+                    put_key(&mut out, key);
+                }
+            }
+            Request::Followed => out.push(7),
         }
         out
     }
@@ -77,15 +90,15 @@ impl Request {
                 Some(Request::Fill(key, token, rest.to_vec()))
             }
             2 => Some(Request::Set(take_key(&mut rest)?, rest.to_vec())),
-            3 => {
-                let mut keys = Vec::new();
-                while !rest.is_empty() {
-                    keys.push(take_key(&mut rest)?);
-                }
-                Some(Request::Delete(keys))
-            }
+            3 => Some(Request::Delete(take_keys(rest)?)),
             4 => rest.is_empty().then_some(Request::Flush),
             5 => rest.is_empty().then_some(Request::Stats),
+            6 => {
+                let (upto, rest) = rest.split_first_chunk()?;
+                let upto = u64::from_le_bytes(*upto);
+                Some(Request::Follow(upto, take_keys(rest)?))
+            }
+            7 => rest.is_empty().then_some(Request::Followed),
             _ => None,
         }
     }
@@ -155,6 +168,14 @@ fn take_key(buf: &mut &[u8]) -> Option<Vec<u8>> {
     Some(key.to_vec())
 }
 
+fn take_keys(mut buf: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut keys = Vec::new();
+    while !buf.is_empty() {
+        keys.push(take_key(&mut buf)?);
+    }
+    Some(keys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,7 +187,10 @@ mod tests {
             Request::Get(k.clone(), 1 << 20),
             Request::Fill(k.clone(), 1 << 40, v.clone()),
             Request::Set(k.clone(), vec![]),
-            Request::Delete(vec![k.clone(), vec![], v]),
+            Request::Delete(vec![k.clone(), vec![], v.clone()]),
+            Request::Follow(1 << 40, vec![k.clone(), v]),
+            Request::Follow(7, vec![]),
+            Request::Followed,
             Request::Delete(vec![]),
             Request::Flush,
             Request::Stats,

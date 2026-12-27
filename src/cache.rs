@@ -70,6 +70,8 @@ pub struct Cache {
     lease_time: Nanos,
     stale_time: Nanos,
     last_token: Token,
+    /// See `follow`.
+    followed: u64,
     stats: Stats,
 }
 
@@ -99,6 +101,7 @@ impl Cache {
             lease_time,
             stale_time,
             last_token: first_token,
+            followed: 0,
             stats: Stats::default(),
         }
     }
@@ -189,6 +192,18 @@ impl Cache {
         };
         // The same bytes under another name, so the count stays right.
         slot.state = State::Missing { stale, lease: None };
+    }
+
+    /// Notes that the delete of every key written up to this index of the
+    /// database's log has arrived. It never goes back: with two daemons, the
+    /// one behind repeats what the other has done.
+    pub fn follow(&mut self, upto: u64) {
+        self.followed = self.followed.max(upto);
+    }
+
+    /// Where a daemon has to go on from. 0, the start, for a new cache.
+    pub fn followed(&self) -> u64 {
+        self.followed
     }
 
     /// Forgets everything, leases and stale values too. For when writes may
