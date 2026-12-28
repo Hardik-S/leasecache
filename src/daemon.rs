@@ -8,8 +8,8 @@ use std::io;
 use std::time::Duration;
 
 /// How long to wait when the log has nothing new. A value that a dead writer
-/// left stays longer than this: a follower hears of a commit only with the
-/// leader's next heartbeat (docs/staleness.md).
+/// left stays for about half of this on average, on top of the commit reaching
+/// the node the daemon asks (docs/staleness.md).
 pub const IDLE: Duration = Duration::from_millis(5);
 
 pub struct Daemon {
