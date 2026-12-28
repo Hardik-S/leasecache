@@ -10,14 +10,20 @@ A 3-node cluster, a cache and a daemon run in one process on loopback, with real
 
 | Daemon follows | p50 | p99 | max |
 |---|---|---|---|
+| node 0 | 2.9 ms | 4.8 ms | 7.2 ms |
+| node 1 | 3.0 ms | 6.0 ms | 7.1 ms |
+| node 2 | 2.9 ms | 4.3 ms | 4.6 ms |
+
+A second run gave 2.9, 3.1 and 2.9 ms (p50), and no value stayed longer than 6.5 ms. Most of it is the daemon's own pause of up to 5 ms when the log has nothing new. It makes no difference which node the daemon follows.
+
+**It used to.** The leader knows an entry is committed once a majority has it, and faultline's leader used to tell the followers only in its next message. With no other load that was the next heartbeat, 50 ms after the last one:
+
+| Daemon followed | p50 | p99 | max |
+|---|---|---|---|
 | node 0, a follower | 54.2 ms | 63.6 ms | 99.5 ms |
 | node 1, a follower | 56.8 ms | 63.4 ms | 67.3 ms |
 | node 2, the leader | 2.9 ms | 6.3 ms | 20.8 ms |
 
-In a second run node 1 led, and it was again the fast one (2.8 ms, against 55.8 and 56.9 ms).
-
-**Why a follower is slower.** The leader knows an entry is committed once a majority has it, but tells the followers only in its next message. Here that is the next heartbeat, 50 ms after the last one. Then comes the daemon's own pause of up to 5 ms.
-
-**What follows from it.** The daemon asks whichever node it reached first, so expect about 60 ms, not 5. Other writes should shorten it, as each carries the commit index along, but that isn't measured here. Following the leader would bring it down to a few ms at the price of more load on the busiest node.
+Following only the leader would have hidden that, at the price of more load on the busiest node. Instead the leader now tells its followers of a commit at once ([faultline#56](https://github.com/Hardik-S/faultline/issues/56)), which helps whoever reads the log from a follower.
 
 Measured on a laptop: Intel Core i7-1355U, NVMe SSD, Windows 11.
