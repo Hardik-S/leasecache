@@ -52,6 +52,56 @@ fn reads_are_cached_and_writes_are_seen() {
     cluster.stop().unwrap();
 }
 
+#[test]
+fn malformed_cache_entries_are_read_from_the_database() {
+    let cluster = Cluster::start("malformed", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let mut client = patient(&cache);
+    let mut store = Store::new(cluster.client(), patient(&cache));
+    store.put(b"k", b"current").unwrap();
+    let current = Some(b"current".to_vec());
+
+    let malformed_values: &[&[u8]] = &[&[], &[0, 1], &[2]];
+    for malformed in malformed_values {
+        client.set(b"k", malformed).unwrap();
+        assert_eq!(store.get(b"k").unwrap(), current);
+        assert_eq!(
+            store.get_maybe_stale(b"k").unwrap(),
+            (current.clone(), false)
+        );
+
+        client.delete(vec![b"k".to_vec()]).unwrap();
+        assert!(matches!(client.get(b"k").unwrap(), Lookup::Miss(_)));
+        assert_eq!(
+            store.get_maybe_stale(b"k").unwrap(),
+            (current.clone(), false)
+        );
+    }
+    assert_eq!(store.db_reads, 3 * malformed_values.len() as u64);
+    cache.stop();
+    cluster.stop().unwrap();
+}
+
+#[test]
+fn cached_absence_and_empty_values_are_distinct_even_when_stale() {
+    let cluster = Cluster::start("empty", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let mut client = patient(&cache);
+    let mut store = Store::new(cluster.client(), patient(&cache));
+    store.put(b"k", b"current").unwrap();
+
+    for (encoded, value) in [([0], None), ([1], Some(vec![]))] {
+        client.set(b"k", &encoded).unwrap();
+        assert_eq!(store.get(b"k").unwrap(), value);
+        client.delete(vec![b"k".to_vec()]).unwrap();
+        assert!(matches!(client.get(b"k").unwrap(), Lookup::Miss(_)));
+        assert_eq!(store.get_maybe_stale(b"k").unwrap(), (value, true));
+    }
+    assert_eq!(store.db_reads, 0);
+    cache.stop();
+    cluster.stop().unwrap();
+}
+
 /// A deleted key reads as absent at once, and that is cached too.
 #[test]
 fn a_delete_is_seen() {

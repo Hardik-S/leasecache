@@ -42,7 +42,7 @@ impl Store {
         loop {
             let left = give_up.saturating_duration_since(Instant::now());
             match self.lookup(key, left.min(WAIT)) {
-                Some(Lookup::Hit(cached)) => return Ok(decode(&cached)),
+                Some(Lookup::Hit(cached)) => return decode(&cached).or_else(|_| self.read_db(key)),
                 Some(Lookup::Miss(token)) => return self.fetch(key, token),
                 Some(Lookup::Wait(_)) if Instant::now() < give_up => {}
                 Some(Lookup::Wait(_)) | None => return self.read_db(key),
@@ -54,11 +54,15 @@ impl Store {
     /// value from before the last write, if that is still around. The bool
     /// says whether it did (L4).
     pub fn get_maybe_stale(&mut self, key: &[u8]) -> io::Result<(Option<Vec<u8>>, bool)> {
-        match self.lookup(key, Duration::ZERO) {
-            Some(Lookup::Hit(cached)) => Ok((decode(&cached), false)),
-            Some(Lookup::Miss(token)) => Ok((self.fetch(key, token)?, false)),
-            Some(Lookup::Wait(Some(stale))) => Ok((decode(&stale), true)),
-            Some(Lookup::Wait(None)) | None => Ok((self.get(key)?, false)),
+        let (cached, stale) = match self.lookup(key, Duration::ZERO) {
+            Some(Lookup::Hit(cached)) => (cached, false),
+            Some(Lookup::Miss(token)) => return Ok((self.fetch(key, token)?, false)),
+            Some(Lookup::Wait(Some(stale))) => (stale, true),
+            Some(Lookup::Wait(None)) | None => return Ok((self.get(key)?, false)),
+        };
+        match decode(&cached) {
+            Ok(value) => Ok((value, stale)),
+            Err(()) => Ok((self.read_db(key)?, false)),
         }
     }
 
@@ -147,9 +151,12 @@ fn encode(value: Option<&[u8]>) -> Vec<u8> {
     }
 }
 
-fn decode(cached: &[u8]) -> Option<Vec<u8>> {
-    match cached.split_first() {
-        Some((1, value)) => Some(value.to_vec()),
-        _ => None,
+/// Only an exact negative entry can establish absence. Invalid bytes tell
+/// us nothing about the key, so the caller must consult the database.
+fn decode(cached: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    match cached {
+        [0] => Ok(None),
+        [1, value @ ..] => Ok(Some(value.to_vec())),
+        _ => Err(()),
     }
 }
