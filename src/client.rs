@@ -11,7 +11,7 @@ use std::time::Duration;
 /// to do without it is the caller's to decide. The next call connects again.
 pub struct CacheClient {
     addr: SocketAddr,
-    conn: Option<TcpStream>,
+    conn: Option<(TcpStream, Duration)>,
     /// How long to wait for a connection, and then for an answer.
     pub timeout: Duration,
 }
@@ -86,23 +86,51 @@ impl CacheClient {
     fn call(&mut self, request: &Request) -> io::Result<Vec<u8>> {
         // Out of `self` until it has answered: after a timeout, a late answer
         // must not be taken for the answer to the next request.
-        let mut conn = match self.conn.take() {
-            Some(conn) => conn,
+        let (mut conn, previous) = match self.conn.take() {
+            Some((conn, timeout)) => (conn, Some(timeout)),
             None => {
                 let conn = TcpStream::connect_timeout(&self.addr, self.timeout)?;
                 conn.set_nodelay(true)?;
-                conn.set_read_timeout(Some(self.timeout))?;
-                conn.set_write_timeout(Some(self.timeout))?;
-                conn
+                (conn, None)
             }
         };
+        if previous != Some(self.timeout) {
+            conn.set_read_timeout(Some(self.timeout))?;
+            conn.set_write_timeout(Some(self.timeout))?;
+        }
         frame::write(&mut conn, &request.encode())?;
         let answer = frame::read(&mut conn)?.ok_or(io::ErrorKind::UnexpectedEof)?;
-        self.conn = Some(conn);
+        self.conn = Some((conn, self.timeout));
         Ok(answer)
     }
 }
 
 fn bad_answer() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "bad answer from the cache")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn changing_timeout_updates_an_open_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = CacheClient::new(listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for _ in 0..2 {
+                assert!(frame::read(&mut stream).unwrap().is_some());
+                frame::write(&mut stream, &[1]).unwrap();
+            }
+        });
+        client.flush().unwrap();
+        client.timeout = Duration::from_secs(2);
+        client.flush().unwrap();
+        server.join().unwrap();
+        let (conn, _) = client.conn.unwrap();
+        assert_eq!(conn.read_timeout().unwrap(), Some(client.timeout));
+        assert_eq!(conn.write_timeout().unwrap(), Some(client.timeout));
+    }
 }
