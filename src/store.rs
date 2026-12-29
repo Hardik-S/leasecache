@@ -62,6 +62,30 @@ impl Store {
         }
     }
 
+    /// `get` for each key, with one round trip to the cache for all of them.
+    ///
+    /// It fills every key it got a lease for before it waits for anyone
+    /// else's fill. Otherwise a slow fill of one key would hold up everyone who
+    /// waits for the others (L12).
+    pub fn get_many(&mut self, keys: &[&[u8]]) -> io::Result<Vec<Option<Vec<u8>>>> {
+        let asked = keys.iter().map(|key| key.to_vec()).collect();
+        let found = self.ask(|cache| cache.get_many(asked)).unwrap_or_default();
+        let mut values = vec![None; keys.len()];
+        let mut later = Vec::new();
+        let mut found = found.into_iter();
+        for (i, key) in keys.iter().enumerate() {
+            match found.next() {
+                Some(Lookup::Hit(cached)) => values[i] = decode(&cached),
+                Some(Lookup::Miss(token)) => values[i] = self.fetch(key, token)?,
+                Some(Lookup::Wait(_)) | None => later.push(i),
+            }
+        }
+        for i in later {
+            values[i] = self.get(keys[i])?;
+        }
+        Ok(values)
+    }
+
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
         self.write(Op::Put(key.to_vec(), value.to_vec())).map(drop)
     }
@@ -107,13 +131,17 @@ impl Store {
         written
     }
 
+    fn lookup(&mut self, key: &[u8], wait: Duration) -> Option<Lookup> {
+        self.ask(|cache| cache.get_waiting(key, wait))
+    }
+
     /// `None` if the cache can't be asked, or failed a moment ago: one that
     /// hangs would otherwise cost every read a timeout.
-    fn lookup(&mut self, key: &[u8], wait: Duration) -> Option<Lookup> {
+    fn ask<T>(&mut self, question: impl FnOnce(&mut CacheClient) -> io::Result<T>) -> Option<T> {
         if self.failed.is_some_and(|at| at.elapsed() < self.retry) {
             return None;
         }
-        let found = self.cache.get_waiting(key, wait);
+        let found = question(&mut self.cache);
         self.answer(found)
     }
 
