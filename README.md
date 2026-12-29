@@ -7,7 +7,7 @@ Memcache leases and log-driven invalidation, from *Scaling Memcache at Facebook*
 
 > 64 clients read one key while another overwrites it every 50 ms. After each write, about 20 of them go to the database with plain sets, and 1 with leases. With nonstop writes, up to 8% of a run's reads with plain sets are stale and don't know it, and none are with leases. See [docs/herd.md](docs/herd.md), including where leases are slower.
 
-**Status:** the cache, its TCP server, the client and the daemon work, tested against a 3-node cluster on loopback. The design is in [DECISIONS.md](DECISIONS.md).
+**Status:** the cache, its TCP server, the client and the daemon work, tested against a 3-node cluster on loopback. How it works is in [docs/design.md](docs/design.md), and the reasons for it in [DECISIONS.md](DECISIONS.md).
 
 ## What is checked
 - `tests/races.rs` runs every interleaving of two clients, two writes and the daemon, with a lease that expires, an eviction or a cache restart at any point: about 200,000 runs for each. No value older than a write may stay cached once that write's delete has arrived. Plain sets, tokens that start over after a restart, and lagging database reads each have to break this, or the check is worth nothing.
