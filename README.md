@@ -34,4 +34,4 @@ cargo build --release
 
 `leasecache stats --cache 127.0.0.1:7100` prints its hits, misses, waits and so on.
 
-An application goes through `leasecache::store::Store`, which reads from the cache first and deletes from it on every put, delete and cas. The daemon covers for one that dies in between. It can be restarted at any time and goes on where it stopped. If the database is replaced by an empty one, restart the cache too (L11).
+An application goes through `leasecache::store::Store`, which reads from the cache first and deletes from it on every put, delete and cas. `Store::get_many` reads a page of keys in one round trip: 24 cached keys take 0.3 ms instead of 3.5 or more ([docs/pages.md](docs/pages.md)). The daemon covers for an application that dies in between. It can be restarted at any time and goes on where it stopped. If the database is replaced by an empty one, restart the cache too (L11).
