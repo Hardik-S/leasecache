@@ -61,3 +61,10 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 - **It only goes forward.** With two daemons, the one behind repeats deletes and can't pull the place back.
 - **Rejected: a file next to the daemon.** It would outlive a cache restart, need its own fsync, and tie the daemon to one machine.
 - **The cost:** the place means something only for the log it came from. Put a new, empty database behind a cache and nothing is deleted until its log is that long. Restart the cache along with it.
+
+## L12. A read of many keys fills what it owes before it waits (extends L3, L8)
+- **One request asks for all keys,** and is answered at once with a hit, a lease or a wait for each. A page needs dozens of keys, and asking for them one by one costs a round trip each (section 3.1 of the paper).
+- **The client first fetches and fills every key it got a lease for, and only then waits for the others.** If it waited first, whoever waits for its keys would also wait for the ones it waits for. With a delete in between that can even close a circle: B waits for x, x is deleted, A gets its lease and waits for y, which B owes. The rule is the one for locks: don't wait for one while someone may be waiting for yours.
+- **The request itself never waits at the server.** The leases in its answer would run down meanwhile, with nobody knowing that they were given.
+- **It still reads the database one key at a time,** as faultline's client has no read of many. So this makes hits cheap, not misses.
+- **An answer that would outgrow a frame ends early,** and the client asks for the rest one by one. Leaving out a hit costs nothing, as looking it up handed out no lease.

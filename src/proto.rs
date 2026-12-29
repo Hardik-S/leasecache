@@ -15,6 +15,9 @@
 //! - `6 | upto: u64 LE | key*`: the daemon's delete, of the keys written up to
 //!   that index of the database's log. Answered `1`.
 //! - `7`: up to which index the log was followed. Answered with a `u64 LE`.
+//! - `8 | key*`: get many. Answered at once with what a get without a wait
+//!   answers for each key, each as `len: u32 LE | bytes`, in the order of the
+//!   keys. It ends early if the rest doesn't fit in a frame.
 //!
 //! The server hangs up on anything else.
 
@@ -31,6 +34,7 @@ pub enum Request {
     Stats,
     Follow(u64, Vec<Vec<u8>>),
     Followed,
+    GetMany(Vec<Vec<u8>>),
 }
 
 impl Request {
@@ -69,6 +73,12 @@ impl Request {
                 }
             }
             Request::Followed => out.push(7),
+            Request::GetMany(keys) => {
+                out.push(8);
+                for key in keys {
+                    put_key(&mut out, key);
+                }
+            }
         }
         out
     }
@@ -99,6 +109,7 @@ impl Request {
                 Some(Request::Follow(upto, take_keys(rest)?))
             }
             7 => rest.is_empty().then_some(Request::Followed),
+            8 => Some(Request::GetMany(take_keys(rest)?)),
             _ => None,
         }
     }
@@ -122,6 +133,12 @@ pub fn decode_lookup(buf: &[u8]) -> Option<Lookup> {
         3 => Some(Lookup::Wait(Some(rest.to_vec()))),
         _ => None,
     }
+}
+
+/// `None` if any of them is malformed.
+pub fn decode_lookups(buf: &[u8]) -> Option<Vec<Lookup>> {
+    let answers = take_keys(buf)?;
+    answers.iter().map(|answer| decode_lookup(answer)).collect()
 }
 
 pub fn encode_stats(s: &Stats) -> Vec<u8> {
@@ -156,7 +173,7 @@ pub fn decode_stats(buf: &[u8]) -> Option<Stats> {
     })
 }
 
-fn put_key(out: &mut Vec<u8>, key: &[u8]) {
+pub fn put_key(out: &mut Vec<u8>, key: &[u8]) {
     out.extend_from_slice(&(key.len() as u32).to_le_bytes());
     out.extend_from_slice(key);
 }
@@ -191,6 +208,7 @@ mod tests {
             Request::Follow(1 << 40, vec![k.clone(), v]),
             Request::Follow(7, vec![]),
             Request::Followed,
+            Request::GetMany(vec![k.clone(), vec![], k.clone()]),
             Request::Delete(vec![]),
             Request::Flush,
             Request::Stats,

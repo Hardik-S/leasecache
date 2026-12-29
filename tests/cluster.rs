@@ -64,6 +64,12 @@ fn malformed_cache_entries_are_read_from_the_database() {
     let malformed_values: &[&[u8]] = &[&[], &[0, 1], &[2]];
     for malformed in malformed_values {
         client.set(b"k", malformed).unwrap();
+        client.set(b"absent", &[0]).unwrap();
+        client.set(b"empty", &[1]).unwrap();
+        assert_eq!(
+            store.get_many(&[b"absent", b"k", b"empty"]).unwrap(),
+            [None, current.clone(), Some(vec![])]
+        );
         assert_eq!(store.get(b"k").unwrap(), current);
         assert_eq!(
             store.get_maybe_stale(b"k").unwrap(),
@@ -77,7 +83,7 @@ fn malformed_cache_entries_are_read_from_the_database() {
             (current.clone(), false)
         );
     }
-    assert_eq!(store.db_reads, 3 * malformed_values.len() as u64);
+    assert_eq!(store.db_reads, 4 * malformed_values.len() as u64);
     cache.stop();
     cluster.stop().unwrap();
 }
@@ -98,6 +104,59 @@ fn cached_absence_and_empty_values_are_distinct_even_when_stale() {
         assert_eq!(store.get_maybe_stale(b"k").unwrap(), (value, true));
     }
     assert_eq!(store.db_reads, 0);
+    cache.stop();
+    cluster.stop().unwrap();
+}
+
+/// Hits, misses, an absent key and one asked for twice, in one read. Each is
+/// fetched once and then cached, and with the cache gone it still answers.
+#[test]
+fn a_read_of_many_keys_fetches_each_miss_once() {
+    let cluster = Cluster::start("many", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let mut store = Store::new(cluster.client(), patient(&cache));
+    for key in [b"a", b"b", b"c"] {
+        store.put(key, key).unwrap();
+    }
+    store.get(b"b").unwrap();
+    let value = |v: &[u8]| Some(v.to_vec());
+    let keys: [&[u8]; 5] = [b"c", b"b", b"none", b"a", b"c"];
+    let values = [value(b"c"), value(b"b"), None, value(b"a"), value(b"c")];
+    assert_eq!(store.get_many(&keys).unwrap(), values);
+    assert_eq!(store.db_reads, 1 + 3);
+    assert_eq!(store.get_many(&keys).unwrap(), values);
+    assert_eq!(store.db_reads, 1 + 3, "all cached");
+    cache.stop();
+    assert_eq!(store.get_many(&keys).unwrap(), values);
+    assert_eq!(store.db_reads, 1 + 3 + 5);
+    cluster.stop().unwrap();
+}
+
+/// While someone else is slow to fill one key, the rest are filled for
+/// everyone, even those that come after it.
+#[test]
+fn a_read_of_many_keys_fills_what_it_owes_before_it_waits() {
+    let cluster = Cluster::start("owes", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let mut other = patient(&cache);
+    let Lookup::Miss(token) = other.get(b"slow").unwrap() else {
+        panic!("the cache is empty");
+    };
+    std::thread::scope(|s| {
+        let read = s.spawn(|| {
+            let mut store = Store::new(cluster.client(), patient(&cache));
+            store.patience = Duration::from_secs(60);
+            store.get_many(&[b"slow", b"owed"]).unwrap()
+        });
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while other.stats().unwrap().fills == 0 {
+            assert!(Instant::now() < give_up, "it waits and owes a fill");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!read.is_finished());
+        assert!(other.fill(b"slow", token, &[1, b'v']).unwrap());
+        assert_eq!(read.join().unwrap(), [Some(b"v".to_vec()), None]);
+    });
     cache.stop();
     cluster.stop().unwrap();
 }

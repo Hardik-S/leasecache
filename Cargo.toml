@@ -6,8 +6,8 @@ license = "MIT"
 description = "Memcache leases and log-driven invalidation in front of faultline"
 
 [dependencies]
-fl-kv = { git = "https://github.com/Hardik-S/faultline", rev = "c7be25a02d1798f94f9a6b6da999fdbe9e6a7cc8" }
-fl-server = { git = "https://github.com/Hardik-S/faultline", rev = "c7be25a02d1798f94f9a6b6da999fdbe9e6a7cc8" }
+fl-kv = { git = "https://github.com/Hardik-S/faultline", rev = "535acbe3d52b1d5a63eb713a47e9ea2edf81bc48" }
+fl-server = { git = "https://github.com/Hardik-S/faultline", rev = "535acbe3d52b1d5a63eb713a47e9ea2edf81bc48" }
 
 # tests/races.rs runs about 600,000 interleavings.
 [profile.test]

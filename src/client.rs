@@ -1,7 +1,7 @@
 //! A connection to the cache server, one request at a time.
 
 use crate::cache::{Lookup, Stats, Token};
-use crate::proto::{Request, decode_lookup, decode_stats};
+use crate::proto::{Request, decode_lookup, decode_lookups, decode_stats};
 use fl_server::frame;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -37,6 +37,16 @@ impl CacheClient {
         let wait = wait.min(self.timeout / 2).as_millis() as u32;
         let answer = self.call(&Request::Get(key.to_vec(), wait))?;
         decode_lookup(&answer).ok_or_else(bad_answer)
+    }
+
+    /// What `get` says for each key, in one round trip. The answer is
+    /// shorter than `keys` if the values are too big for one.
+    pub fn get_many(&mut self, keys: Vec<Vec<u8>>) -> io::Result<Vec<Lookup>> {
+        let asked = keys.len();
+        let answer = self.call(&Request::GetMany(keys))?;
+        decode_lookups(&answer)
+            .filter(|found| found.len() <= asked)
+            .ok_or_else(bad_answer)
     }
 
     /// Whether the value was taken (see `Cache::fill`).
