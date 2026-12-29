@@ -77,6 +77,26 @@ fn a_restart_voids_leases_and_clients_reconnect() {
     server.stop();
 }
 
+/// Each key is answered as if it had been asked for alone.
+#[test]
+fn a_get_of_many_answers_each_key_in_order() {
+    let server = serve("127.0.0.1:0");
+    let mut a = CacheClient::new(server.addr());
+    let mut b = CacheClient::new(server.addr());
+    let many = |keys: &[&str]| keys.iter().map(|k| k.as_bytes().to_vec()).collect();
+    a.set(b"hit", b"v").unwrap();
+    assert!(matches!(a.get(b"taken").unwrap(), Lookup::Miss(_)));
+    let found = b.get_many(many(&["miss", "hit", "taken", "miss"])).unwrap();
+    let [Lookup::Miss(token), rest @ ..] = &found[..] else {
+        panic!("{found:?}");
+    };
+    let hit = Lookup::Hit(b"v".to_vec());
+    assert_eq!(rest, [hit, Lookup::Wait(None), Lookup::Wait(None)]);
+    assert!(b.fill(b"miss", *token, b"new").unwrap(), "a real lease");
+    assert_eq!(b.get_many(vec![]).unwrap(), []);
+    server.stop();
+}
+
 /// The cache keeps the furthest index any daemon got to, for as long as it
 /// keeps its values: a flush leaves it, a restart doesn't.
 #[test]

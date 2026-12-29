@@ -5,7 +5,7 @@
 // and not the sockets, ever limits throughput.
 
 use crate::cache::{Cache, Lookup, Nanos, Token};
-use crate::proto::{Request, encode_lookup, encode_stats};
+use crate::proto::{Request, encode_lookup, encode_stats, put_key};
 use fl_server::frame;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -163,6 +163,17 @@ impl Shared {
                 }
             }
             Request::Stats => return encode_stats(&inner.cache.stats()),
+            Request::GetMany(keys) => {
+                let mut out = Vec::new();
+                for key in keys {
+                    let answer = encode_lookup(&inner.cache.get(now, &key));
+                    if out.len() + 4 + answer.len() > frame::MAX {
+                        break;
+                    }
+                    put_key(&mut out, &answer);
+                }
+                return out;
+            }
         }
         vec![1]
     }
@@ -238,6 +249,7 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::decode_lookups;
 
     const LONG: Duration = Duration::from_secs(20);
 
@@ -332,6 +344,21 @@ mod tests {
         for get in gets {
             assert!(matches!(get.join().unwrap(), Lookup::Miss(_)));
         }
+    }
+
+    /// Two values that fit in a frame each, but not together.
+    #[test]
+    fn a_get_of_many_ends_where_the_frame_does() {
+        let shared = shared();
+        shared.lock().cache = Cache::new(4 * frame::MAX, 1, 1, 0);
+        let big = vec![b'v'; frame::MAX / 2];
+        let keys = [b"a".to_vec(), b"b".to_vec()];
+        for key in &keys {
+            shared.answer(Request::Set(key.clone(), big.clone()));
+        }
+        let answer = shared.answer(Request::GetMany(keys.to_vec()));
+        assert!(answer.len() <= frame::MAX);
+        assert_eq!(decode_lookups(&answer), Some(vec![Lookup::Hit(big)]));
     }
 
     #[test]
