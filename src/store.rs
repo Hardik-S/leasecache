@@ -21,7 +21,7 @@ pub struct Store {
     /// How long reads leave the cache alone after it failed (L9).
     pub retry: Duration,
     failed: Option<Instant>,
-    /// How many reads went to the database.
+    /// How many keys were read from the database.
     pub db_reads: u64,
 }
 
@@ -62,7 +62,8 @@ impl Store {
         }
     }
 
-    /// `get` for each key, with one round trip to the cache for all of them.
+    /// `get` for each key, with one request to the cache for all of them, one
+    /// to the database for all that missed, and one to fill those.
     ///
     /// It fills every key it got a lease for before it waits for anyone
     /// else's fill. Otherwise a slow fill of one key would hold up everyone who
@@ -71,14 +72,25 @@ impl Store {
         let asked = keys.iter().map(|key| key.to_vec()).collect();
         let found = self.ask(|cache| cache.get_many(asked)).unwrap_or_default();
         let mut values = vec![None; keys.len()];
-        let mut later = Vec::new();
+        let (mut missed, mut later) = (Vec::new(), Vec::new());
         let mut found = found.into_iter();
-        for (i, key) in keys.iter().enumerate() {
+        for (i, value) in values.iter_mut().enumerate() {
             match found.next() {
-                Some(Lookup::Hit(cached)) => values[i] = decode(&cached),
-                Some(Lookup::Miss(token)) => values[i] = self.fetch(key, token)?,
+                Some(Lookup::Hit(cached)) => *value = decode(&cached),
+                Some(Lookup::Miss(token)) => missed.push((i, token)),
                 Some(Lookup::Wait(_)) | None => later.push(i),
             }
+        }
+        if !missed.is_empty() {
+            // After all the leases, as in `fetch`.
+            let read = self.read_db_many(missed.iter().map(|&(i, _)| keys[i]))?;
+            let mut fills = Vec::new();
+            for ((i, token), value) in missed.into_iter().zip(read) {
+                fills.push((keys[i].to_vec(), token, encode(value.as_deref())));
+                values[i] = value;
+            }
+            let filled = self.cache.fill_many(fills);
+            self.answer(filled);
         }
         for i in later {
             values[i] = self.get(keys[i])?;
@@ -163,6 +175,23 @@ impl Store {
     fn read_db(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.db_reads += 1;
         self.db.get(key)
+    }
+
+    /// In one request, unless the database says that it is too big for one.
+    fn read_db_many<'a>(
+        &mut self,
+        keys: impl Iterator<Item = &'a [u8]>,
+    ) -> io::Result<Vec<Option<Vec<u8>>>> {
+        let keys: Vec<Vec<u8>> = keys.map(<[u8]>::to_vec).collect();
+        match self.db.get_many(keys.clone()) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                keys.iter().map(|key| self.read_db(key)).collect()
+            }
+            read => {
+                self.db_reads += keys.len() as u64;
+                read
+            }
+        }
     }
 }
 
