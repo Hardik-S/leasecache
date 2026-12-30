@@ -26,7 +26,14 @@ pub enum Way {
     Leases,
     /// `Store::get_maybe_stale`.
     StaleAllowed,
+    /// `Store::get` with the cache down and nothing in its place.
+    Down,
+    /// `Store::get` with the cache down and a spare (L14).
+    Spare,
 }
+
+/// The spare's max age.
+const MAX_AGE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub struct Report {
@@ -60,17 +67,45 @@ pub fn run(cluster: &Cluster, way: Way, load: &Load) -> io::Result<Report> {
         stale_time: Duration::from_secs(60),
         max_age: Duration::MAX,
     };
-    let cache = server::spawn(&cfg, TcpListener::bind("127.0.0.1:0")?)?;
-    let addr = cache.addr();
+    let serve = |cfg: &Config| server::spawn(cfg, TcpListener::bind("127.0.0.1:0")?);
+    let cache = serve(&cfg)?;
+    let down = matches!(way, Way::Down | Way::Spare);
+    let addr = if down {
+        TcpListener::bind("127.0.0.1:0")?.local_addr()? // closed again at once
+    } else {
+        cache.addr()
+    };
+    let spare = serve(&Config {
+        max_age: MAX_AGE,
+        ..cfg
+    })?;
+    let store = || {
+        let cache = if down {
+            CacheClient::new(addr) // no use in being patient with it
+        } else {
+            cache_client(addr)
+        };
+        let mut store = Store::new(cluster.client(), cache);
+        if way == Way::Spare {
+            store = store.with_spare(cache_client(spare.addr()));
+        }
+        store.patience = Duration::from_secs(60);
+        store
+    };
     // Its own key, so what the runs before this one wrote doesn't matter.
     let key = format!("hot-{addr}").into_bytes();
-    let mut writer = store(cluster, addr);
+    let mut writer = store();
     writer.put(&key, &0u64.to_le_bytes())?;
 
     let (done, announced) = (AtomicBool::new(false), AtomicU64::new(0));
     let mut report = thread::scope(|s| {
         let handles: Vec<_> = (0..load.readers)
-            .map(|_| s.spawn(|| read(cluster, addr, way, load.think, &key, &done, &announced)))
+            .map(|_| {
+                s.spawn(|| {
+                    let plain = (cache_client(addr), cluster.client());
+                    read(store(), plain, way, load.think, &key, &done, &announced)
+                })
+            })
             .collect();
         let end = Instant::now() + load.time;
         let mut wrote = Ok(());
@@ -94,13 +129,8 @@ pub fn run(cluster: &Cluster, way: Way, load: &Load) -> io::Result<Report> {
     report.took.sort_unstable();
     report.writes = announced.load(SeqCst);
     cache.stop();
+    spare.stop();
     Ok(report)
-}
-
-fn store(cluster: &Cluster, cache: SocketAddr) -> Store {
-    let mut store = Store::new(cluster.client(), cache_client(cache));
-    store.patience = Duration::from_secs(60);
-    store
 }
 
 /// With many threads on few cores an answer can take a while, and a reader
@@ -112,23 +142,21 @@ fn cache_client(addr: SocketAddr) -> CacheClient {
 }
 
 fn read(
-    cluster: &Cluster,
-    addr: SocketAddr,
+    mut store: Store,
+    (mut cache, mut db): (CacheClient, Client),
     way: Way,
     think: Duration,
     key: &[u8],
     done: &AtomicBool,
     announced: &AtomicU64,
 ) -> io::Result<Report> {
-    let mut store = store(cluster, addr);
-    let (mut db, mut cache) = (cluster.client(), cache_client(addr));
     let mut report = Report::default();
     while !done.load(SeqCst) {
         let newest = announced.load(SeqCst);
         let start = Instant::now();
         let (value, marked) = match way {
             Way::Plain => plain_get(&mut cache, &mut db, key, &mut report.db_reads)?,
-            Way::Leases => (store.get(key)?, false),
+            Way::Leases | Way::Down | Way::Spare => (store.get(key)?, false),
             Way::StaleAllowed => store.get_maybe_stale(key)?,
         };
         report.took.push(start.elapsed());

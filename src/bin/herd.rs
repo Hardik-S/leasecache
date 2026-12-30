@@ -28,7 +28,13 @@ fn main() {
     );
     println!("way           reads/s  db reads  writes  db/write  stale  marked  p50 ms  p99 ms");
     for _ in 0..flag("--rounds", 3) {
-        for way in [Way::Plain, Way::Leases, Way::StaleAllowed] {
+        for way in [
+            Way::Plain,
+            Way::Leases,
+            Way::StaleAllowed,
+            Way::Down,
+            Way::Spare,
+        ] {
             let r = herd::run(&cluster, way, &load).expect("run");
             let reads = r.took.len();
             let at = |q: f64| r.took[((reads - 1) as f64 * q) as usize].as_secs_f64() * 1e3;

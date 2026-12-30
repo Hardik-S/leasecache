@@ -24,6 +24,13 @@ fn leases_stop_the_herd() {
         assert!(!r.took.is_empty());
         assert_eq!(r.marked > 0, way == Way::StaleAllowed, "{way:?}");
     }
+    // Down, one read per value, and one each time the spare drops one that is
+    // too old.
+    let spare = run(&cluster, Way::Spare, &load).unwrap();
+    assert!(spare.db_reads <= spare.writes + 3, "{}", spare.db_reads);
+    assert_eq!(spare.stale, 0);
+    let down = run(&cluster, Way::Down, &load).unwrap();
+    assert!(down.db_reads > 10 * spare.db_reads, "{}", down.db_reads);
     let plain = run(&cluster, Way::Plain, &load).unwrap();
     assert!(plain.db_reads > 2 * plain.writes, "{}", plain.db_reads);
     cluster.stop().unwrap();
