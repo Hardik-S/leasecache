@@ -26,6 +26,7 @@ fn main() {
         capacity: 64 << 20,
         lease_time: Duration::from_secs(60),
         stale_time: Duration::from_secs(60),
+        max_age: Duration::MAX,
     };
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let cache = server::spawn(&cfg, listener).expect("start the cache");
