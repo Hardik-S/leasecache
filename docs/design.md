@@ -31,7 +31,7 @@ A look-aside cache has two well-known races (L1).
 
 `Store::get_many` does this for many keys with one request to the cache, one to the database for those that missed, and one to fill them (L12, L13).
 
-A cache that can't be reached makes reads slower and never fails them: they go to the database, and the cache is left alone for a second (L9).
+A cache that can't be reached makes reads slower and never fails them: they go to the database, or to a spare server if there is one (L14), and the cache is left alone for a second (L9).
 
 ## A write
 Put, delete and cas go to the database first and then delete the key, whatever the database answered (L10). The delete voids the lease, even if nothing was cached.
@@ -70,4 +70,4 @@ An evicted slot takes its lease along, and the fill is refused. That is safe and
 ## What it doesn't do
 - **More than one cache server.** There is no pool and no hashing of keys to servers. A fleet needs that, and with it the case of two clients that disagree on where a key lives.
 - **Bound staleness while the daemon can't reach the cache.** If clients still can, old values stay until it is back. The paper has the same gap.
-- **Hold back a herd while the cache is down.** Those reads go to the database with nothing in between. The paper has spare servers for this.
+- **Hold back a herd while the cache is down, without a spare server.** Then those reads go to the database with nothing in between. With one, they go there (L14), and a value on it can be out of date for as long as its `--max-age-ms`.
