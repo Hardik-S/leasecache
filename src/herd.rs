@@ -58,6 +58,7 @@ pub fn run(cluster: &Cluster, way: Way, load: &Load) -> io::Result<Report> {
         capacity: 1 << 20,
         lease_time: Duration::from_secs(60),
         stale_time: Duration::from_secs(60),
+        max_age: Duration::MAX,
     };
     let cache = server::spawn(&cfg, TcpListener::bind("127.0.0.1:0")?)?;
     let addr = cache.addr();

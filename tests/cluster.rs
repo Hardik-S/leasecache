@@ -17,6 +17,7 @@ fn serve(addr: &str) -> Handle {
         capacity: 1 << 20,
         lease_time: Duration::from_secs(60),
         stale_time: Duration::from_secs(60),
+        max_age: Duration::MAX,
     };
     server::spawn(&cfg, TcpListener::bind(addr).unwrap()).unwrap()
 }
@@ -85,6 +86,7 @@ fn a_page_too_big_for_one_answer_is_still_read() {
         capacity: 8 << 20,
         lease_time: Duration::from_secs(60),
         stale_time: Duration::from_secs(60),
+        max_age: Duration::MAX,
     };
     let cache = server::spawn(&cfg, TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
     let mut store = Store::new(cluster.client(), patient(&cache));

@@ -10,6 +10,7 @@ const CONFIG: Config = Config {
     capacity: 1 << 20,
     lease_time: Duration::from_secs(10),
     stale_time: Duration::from_secs(10),
+    max_age: Duration::MAX,
 };
 
 fn serve(addr: &str) -> Handle {

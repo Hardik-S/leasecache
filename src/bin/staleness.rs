@@ -27,6 +27,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         capacity: 1 << 20,
         lease_time: Duration::from_secs(2),
         stale_time: Duration::from_secs(2),
+        max_age: Duration::MAX,
     };
     let cache = server::spawn(&cfg, TcpListener::bind("127.0.0.1:0")?)?;
     let mut db = cluster.client();

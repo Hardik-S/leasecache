@@ -76,9 +76,9 @@ impl World {
                     }
                     Client::Fills(token, value) => {
                         if flaw == Flaw::PlainSets {
-                            self.cache.set(KEY, vec![value]);
+                            self.cache.set(0, KEY, vec![value]);
                         } else {
-                            self.cache.fill(KEY, token, vec![value]);
+                            self.cache.fill(self.now, KEY, token, vec![value]);
                         }
                         Client::Done
                     }
@@ -96,7 +96,7 @@ impl World {
             },
             Step::Mishap => match self.mishap.take() {
                 Some(Mishap::LeaseRunsOut) => self.now += LEASE_TIME,
-                Some(Mishap::Eviction) => self.cache.set(b"big", vec![0; 180]),
+                Some(Mishap::Eviction) => self.cache.set(0, b"big", vec![0; 180]),
                 Some(Mishap::Restart(first)) => self.cache = cache(first),
                 None => return false,
             },
@@ -115,7 +115,7 @@ impl World {
 }
 
 fn cache(first_token: Token) -> Cache {
-    Cache::new(CAPACITY, LEASE_TIME, 0, first_token)
+    Cache::new(CAPACITY, LEASE_TIME, 0, u64::MAX, first_token)
 }
 
 /// Runs everything that can follow `world`, depth first, and counts the

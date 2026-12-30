@@ -80,6 +80,7 @@ fn serve(flags: &Flags) -> Result<(), String> {
             .ok_or("--capacity-mb: too large")?,
         lease_time: Duration::from_millis(flags.get("--lease-ms")?.unwrap_or(2_000)),
         stale_time: Duration::from_millis(flags.get("--stale-ms")?.unwrap_or(2_000)),
+        max_age: Duration::MAX,
     };
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
     let server = server::spawn(&cfg, listener).map_err(|e| e.to_string())?;
