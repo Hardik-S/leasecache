@@ -10,14 +10,19 @@ use leasecache::local::Cluster;
 use leasecache::server::{self, Config, Handle};
 use leasecache::store::Store;
 use std::net::TcpListener;
+use std::thread;
 use std::time::{Duration, Instant};
 
 fn serve(addr: &str) -> Handle {
+    serve_for(addr, Duration::MAX)
+}
+
+fn serve_for(addr: &str, max_age: Duration) -> Handle {
     let cfg = Config {
         capacity: 1 << 20,
         lease_time: Duration::from_secs(60),
         stale_time: Duration::from_secs(60),
-        max_age: Duration::MAX,
+        max_age,
     };
     server::spawn(&cfg, TcpListener::bind(addr).unwrap()).unwrap()
 }
@@ -232,6 +237,68 @@ fn the_cache_can_be_down() {
     assert_eq!(store.get(b"k").unwrap(), Some(b"v2".to_vec()));
     let maybe_stale = store.get_maybe_stale(b"k").unwrap();
     assert_eq!(maybe_stale, (Some(b"v2".to_vec()), false));
+    cluster.stop().unwrap();
+}
+
+/// With the cache gone, one read of the database serves every store that has
+/// the spare, and the next read after a write sees it.
+#[test]
+fn a_spare_takes_over_while_the_cache_is_down() {
+    let cluster = Cluster::start("spare", 10_000).unwrap();
+    let (cache, spare) = (serve("127.0.0.1:0"), serve("127.0.0.1:0"));
+    let store = || {
+        let cache = CacheClient::new(cache.addr());
+        Store::new(cluster.client(), cache).with_spare(patient(&spare))
+    };
+    let (mut a, mut b) = (store(), store());
+    a.put(b"k", b"v1").unwrap();
+    a.get(b"k").unwrap();
+    assert!(matches!(
+        patient(&spare).get(b"k").unwrap(),
+        Lookup::Miss(_)
+    ));
+    patient(&spare).flush().unwrap();
+
+    cache.stop();
+    a.put(b"k", b"v2").unwrap();
+    a.put(b"l", b"v").unwrap();
+    let page = [&b"k"[..], b"l"];
+    let expected = [Some(b"v2".to_vec()), Some(b"v".to_vec())];
+    assert_eq!(a.get_many(&page).unwrap(), expected);
+    assert_eq!(b.get_many(&page).unwrap(), expected);
+    assert_eq!(b.get(b"k").unwrap(), expected[0]);
+    assert_eq!((a.db_reads, b.db_reads), (3, 0));
+
+    b.put(b"k", b"v3").unwrap();
+    assert_eq!(a.get(b"k").unwrap(), Some(b"v3".to_vec()));
+    assert_eq!(b.get(b"k").unwrap(), Some(b"v3".to_vec()));
+    assert_eq!((a.db_reads, b.db_reads), (4, 0));
+    spare.stop();
+    cluster.stop().unwrap();
+}
+
+/// One store can't reach the cache and uses the spare. Another can, so its
+/// write isn't deleted from the spare. The first sees it once what it had
+/// cached there is too old.
+#[test]
+fn stores_that_disagree_do_so_for_max_age_at_most() {
+    let max_age = Duration::from_millis(300);
+    let cluster = Cluster::start("disagree", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let spare = serve_for("127.0.0.1:0", max_age);
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cut_off = CacheClient::new(gone.local_addr().unwrap());
+    let mut cut_off = Store::new(cluster.client(), cut_off).with_spare(patient(&spare));
+    let mut other = Store::new(cluster.client(), patient(&cache)).with_spare(patient(&spare));
+    other.put(b"k", b"v1").unwrap();
+    assert_eq!(cut_off.get(b"k").unwrap(), Some(b"v1".to_vec()));
+    let cached = Instant::now();
+    other.put(b"k", b"v2").unwrap();
+    thread::sleep(max_age.saturating_sub(cached.elapsed()));
+    assert_eq!(cut_off.get(b"k").unwrap(), Some(b"v2".to_vec()));
+    assert_eq!(cut_off.db_reads, 2, "one read per max age");
+    cache.stop();
+    spare.stop();
     cluster.stop().unwrap();
 }
 

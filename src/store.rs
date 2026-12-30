@@ -15,26 +15,49 @@ const WAIT: Duration = Duration::from_millis(100);
 /// The cache only ever makes this faster: none of its errors are returned.
 pub struct Store {
     db: Client,
-    cache: CacheClient,
+    /// The cache, then the spare if there is one.
+    caches: Vec<Side>,
+    /// Which of them answered last. Its leases mean nothing to the other.
+    using: usize,
     /// How long to wait for someone else's fill before reading the database.
     pub patience: Duration,
-    /// How long reads leave the cache alone after it failed (L9).
+    /// How long reads leave a cache alone after it failed (L9).
     pub retry: Duration,
-    failed: Option<Instant>,
     /// How many keys were read from the database.
     pub db_reads: u64,
+}
+
+struct Side {
+    client: CacheClient,
+    /// When it failed, if that was its last answer.
+    failed: Option<Instant>,
 }
 
 impl Store {
     pub fn new(db: Client, cache: CacheClient) -> Store {
         Store {
             db,
-            cache,
+            caches: vec![Side {
+                client: cache,
+                failed: None,
+            }],
+            using: 0,
             patience: Duration::from_millis(500),
             retry: Duration::from_secs(1),
-            failed: None,
             db_reads: 0,
         }
+    }
+
+    /// Reads go to `spare` while the cache fails, and not to the database
+    /// (L14). Its server needs a short max age: writers that do reach the
+    /// cache don't delete from the spare.
+    pub fn with_spare(mut self, spare: CacheClient) -> Store {
+        self.caches.truncate(1);
+        self.caches.push(Side {
+            client: spare,
+            failed: None,
+        });
+        self
     }
 
     pub fn get(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
@@ -69,8 +92,8 @@ impl Store {
     /// else's fill. Otherwise a slow fill of one key would hold up everyone who
     /// waits for the others (L12).
     pub fn get_many(&mut self, keys: &[&[u8]]) -> io::Result<Vec<Option<Vec<u8>>>> {
-        let asked = keys.iter().map(|key| key.to_vec()).collect();
-        let Some(found) = self.ask(|cache| cache.get_many(asked)) else {
+        let asked: Vec<Vec<u8>> = keys.iter().map(|key| key.to_vec()).collect();
+        let Some(found) = self.ask(|cache| cache.get_many(asked.clone())) else {
             return self.read_db_many(keys.iter().copied());
         };
         let mut values = vec![None; keys.len()];
@@ -91,8 +114,7 @@ impl Store {
                 fills.push((keys[i].to_vec(), token, encode(value.as_deref())));
                 values[i] = value;
             }
-            let filled = self.cache.fill_many(fills);
-            self.answer(filled);
+            self.ask_one(self.using, |cache| cache.fill_many(fills));
         }
         for i in later {
             values[i] = self.get(keys[i])?;
@@ -136,12 +158,17 @@ impl Store {
 
     /// After an error the write may or may not have taken effect, so the key
     /// is deleted from the cache either way. If that fails, or this process
-    /// dies first, the daemon still does it (L5).
+    /// dies first, the daemon still does it (L5). If it fails, others may be
+    /// reading from the spare, so the key is deleted there.
     fn write(&mut self, op: Op) -> io::Result<Reply> {
         let key = op.key().to_vec();
         let written = self.db.call(op);
-        let deleted = self.cache.delete(vec![key]);
-        self.answer(deleted);
+        for i in 0..self.caches.len() {
+            let deleted = self.ask_one(i, |cache| cache.delete(vec![key.clone()]));
+            if deleted.is_some() {
+                break;
+            }
+        }
         written
     }
 
@@ -149,28 +176,38 @@ impl Store {
         self.ask(|cache| cache.get_waiting(key, wait))
     }
 
-    /// `None` if the cache can't be asked, or failed a moment ago: one that
-    /// hangs would otherwise cost every read a timeout.
-    fn ask<T>(&mut self, question: impl FnOnce(&mut CacheClient) -> io::Result<T>) -> Option<T> {
-        if self.failed.is_some_and(|at| at.elapsed() < self.retry) {
-            return None;
-        }
-        let found = question(&mut self.cache);
-        self.answer(found)
+    /// Asks the first cache that answers. One that failed a moment ago isn't
+    /// asked: if it hangs, it would cost every read a timeout. `None` if that
+    /// leaves nobody.
+    fn ask<T>(&mut self, question: impl Fn(&mut CacheClient) -> io::Result<T>) -> Option<T> {
+        (0..self.caches.len()).find_map(|i| {
+            let failed = self.caches[i].failed;
+            if failed.is_some_and(|at| at.elapsed() < self.retry) {
+                return None;
+            }
+            self.using = i;
+            self.ask_one(i, &question)
+        })
     }
 
-    /// Takes note if the cache failed.
-    fn answer<T>(&mut self, result: io::Result<T>) -> Option<T> {
-        self.failed = result.is_err().then(Instant::now);
-        result.ok()
+    /// Asks that one whatever it did before, and takes note if it fails.
+    fn ask_one<T>(
+        &mut self,
+        i: usize,
+        question: impl FnOnce(&mut CacheClient) -> io::Result<T>,
+    ) -> Option<T> {
+        let side = &mut self.caches[i];
+        let answer = question(&mut side.client);
+        side.failed = answer.is_err().then(Instant::now);
+        answer.ok()
     }
 
     /// The read comes after the lease, which is what makes the fill safe: it
     /// sees every write whose delete came before the lease (L2).
     fn fetch(&mut self, key: &[u8], token: Token) -> io::Result<Option<Vec<u8>>> {
         let value = self.read_db(key)?;
-        let filled = self.cache.fill(key, token, &encode(value.as_deref()));
-        self.answer(filled);
+        let cached = encode(value.as_deref());
+        self.ask_one(self.using, |cache| cache.fill(key, token, &cached));
         Ok(value)
     }
 
