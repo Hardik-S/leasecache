@@ -51,7 +51,18 @@ impl CacheClient {
 
     /// Whether the value was taken (see `Cache::fill`).
     pub fn fill(&mut self, key: &[u8], token: Token, value: &[u8]) -> io::Result<bool> {
-        self.yes_or_no(&Request::Fill(key.to_vec(), token, value.to_vec()))
+        let taken = self.fill_many(vec![(key.to_vec(), token, value.to_vec())])?;
+        Ok(taken == [true])
+    }
+
+    /// `fill` for each key, in one round trip.
+    pub fn fill_many(&mut self, fills: Vec<(Vec<u8>, Token, Vec<u8>)>) -> io::Result<Vec<bool>> {
+        let asked = fills.len();
+        let answer = self.call(&Request::Fill(fills))?;
+        if answer.len() != asked || answer.iter().any(|&taken| taken > 1) {
+            return Err(bad_answer());
+        }
+        Ok(answer.iter().map(|&taken| taken == 1).collect())
     }
 
     pub fn set(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {

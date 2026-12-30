@@ -97,6 +97,25 @@ fn a_get_of_many_answers_each_key_in_order() {
     server.stop();
 }
 
+/// One request fills many keys, and each lease in it counts for itself.
+#[test]
+fn a_fill_of_many_takes_or_refuses_each_key() {
+    let server = serve("127.0.0.1:0");
+    let mut c = CacheClient::new(server.addr());
+    let keys = [b"a", b"b", b"c"].map(|k| k.to_vec());
+    let found = c.get_many(keys.to_vec()).unwrap();
+    c.delete(vec![b"b".to_vec()]).unwrap(); // takes its lease back
+    let fills = keys.iter().zip(&found).map(|(key, lookup)| match lookup {
+        Lookup::Miss(token) => (key.clone(), *token, b"v".to_vec()),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(c.fill_many(fills.collect()).unwrap(), [true, false, true]);
+    assert_eq!(c.get(b"a").unwrap(), Lookup::Hit(b"v".to_vec()));
+    assert!(matches!(c.get(b"b").unwrap(), Lookup::Miss(_)));
+    assert_eq!(c.fill_many(vec![]).unwrap(), []);
+    server.stop();
+}
+
 /// The cache keeps the furthest index any daemon got to, for as long as it
 /// keeps its values: a flush leaves it, a restart doesn't.
 #[test]

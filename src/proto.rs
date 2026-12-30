@@ -6,7 +6,8 @@
 //!   u64 LE` for a miss with a lease, `2` for wait, or `3 | value` for wait,
 //!   with the stale value. The server holds back a wait for up to `wait`
 //!   milliseconds, in case the key is filled (L8).
-//! - `1 | token: u64 LE | key | value`: fill. Answered `1` if taken, or `0`.
+//! - `1 | (token: u64 LE | key | value)*`: fill, here with `value` written as
+//!   a key is. Answered with a byte for each: `1` if taken, or `0`.
 //! - `2 | key | value`: set. Answered `1`.
 //! - `3 | key*`: delete. Answered `1`.
 //! - `4`: flush. Answered `1`.
@@ -27,7 +28,8 @@ use crate::cache::{Lookup, Stats, Token};
 pub enum Request {
     /// The key, and for how many milliseconds a wait may be held back.
     Get(Vec<u8>, u32),
-    Fill(Vec<u8>, Token, Vec<u8>),
+    /// Any number of keys, each with its lease and its value.
+    Fill(Vec<(Vec<u8>, Token, Vec<u8>)>),
     Set(Vec<u8>, Vec<u8>),
     Delete(Vec<Vec<u8>>),
     Flush,
@@ -46,11 +48,13 @@ impl Request {
                 out.extend_from_slice(&wait.to_le_bytes());
                 put_key(&mut out, key);
             }
-            Request::Fill(key, token, value) => {
+            Request::Fill(fills) => {
                 out.push(1);
-                out.extend_from_slice(&token.to_le_bytes());
-                put_key(&mut out, key);
-                out.extend_from_slice(value);
+                for (key, token, value) in fills {
+                    out.extend_from_slice(&token.to_le_bytes());
+                    put_key(&mut out, key);
+                    put_key(&mut out, value);
+                }
             }
             Request::Set(key, value) => {
                 out.push(2);
@@ -94,10 +98,14 @@ impl Request {
                 rest.is_empty().then_some(Request::Get(key, wait))
             }
             1 => {
-                let (token, mut rest) = rest.split_first_chunk()?;
-                let key = take_key(&mut rest)?;
-                let token = Token::from_le_bytes(*token);
-                Some(Request::Fill(key, token, rest.to_vec()))
+                let mut fills = Vec::new();
+                while !rest.is_empty() {
+                    let (token, after) = rest.split_first_chunk()?;
+                    rest = after;
+                    let token = Token::from_le_bytes(*token);
+                    fills.push((take_key(&mut rest)?, token, take_key(&mut rest)?));
+                }
+                Some(Request::Fill(fills))
             }
             2 => Some(Request::Set(take_key(&mut rest)?, rest.to_vec())),
             3 => Some(Request::Delete(take_keys(rest)?)),
@@ -202,10 +210,14 @@ mod tests {
         let (k, v) = (b"key".to_vec(), b"value".to_vec());
         for request in [
             Request::Get(k.clone(), 1 << 20),
-            Request::Fill(k.clone(), 1 << 40, v.clone()),
+            Request::Fill(vec![
+                (k.clone(), 1 << 40, v.clone()),
+                (v.clone(), 7, vec![]),
+            ]),
+            Request::Fill(vec![]),
             Request::Set(k.clone(), vec![]),
             Request::Delete(vec![k.clone(), vec![], v.clone()]),
-            Request::Follow(1 << 40, vec![k.clone(), v]),
+            Request::Follow(1 << 40, vec![k.clone(), v.clone()]),
             Request::Follow(7, vec![]),
             Request::Followed,
             Request::GetMany(vec![k.clone(), vec![], k.clone()]),
@@ -218,6 +230,10 @@ mod tests {
         let get = Request::Get(k.clone(), 0).encode();
         for cut in 0..get.len() {
             assert_eq!(Request::decode(&get[..cut]), None, "cut at {cut}");
+        }
+        let fill = Request::Fill(vec![(k.clone(), 7, v.clone())]).encode();
+        for cut in 2..fill.len() {
+            assert_eq!(Request::decode(&fill[..cut]), None, "cut at {cut}");
         }
         let long_key = [&[3][..], &u32::MAX.to_le_bytes(), &k].concat();
         for garbage in [&[9][..], &[4, 0], &[&get[..], &[0]].concat(), &long_key] {

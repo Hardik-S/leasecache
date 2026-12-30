@@ -146,8 +146,9 @@ impl Shared {
         let now = self.now();
         match request {
             Request::Get(..) => unreachable!("answered above"),
-            Request::Fill(key, token, value) => {
-                return vec![u8::from(inner.fill(&key, token, value))];
+            Request::Fill(fills) => {
+                let fill = |(key, token, value): (Vec<u8>, _, _)| inner.fill(&key, token, value);
+                return fills.into_iter().map(fill).map(u8::from).collect();
             }
             Request::Set(key, value) => inner.cache.set(&key, value),
             Request::Delete(keys) => inner.delete(now, &keys),
@@ -298,7 +299,7 @@ mod tests {
         let shared = shared();
         let token = lease(&shared);
         let gets = wait(&shared, 3);
-        shared.answer(Request::Fill(b"k".to_vec(), token, b"v".to_vec()));
+        shared.answer(Request::Fill(vec![(b"k".to_vec(), token, b"v".to_vec())]));
         for get in gets {
             assert_eq!(get.join().unwrap(), Lookup::Hit(b"v".to_vec()));
         }
@@ -325,7 +326,7 @@ mod tests {
         let (Some(Lookup::Miss(token)), None) = (sent.next(), sent.next()) else {
             panic!("one get should have the lease");
         };
-        shared.answer(Request::Fill(b"k".to_vec(), token, b"new".to_vec()));
+        shared.answer(Request::Fill(vec![(b"k".to_vec(), token, b"new".to_vec())]));
         for get in rest {
             assert_eq!(get.join().unwrap(), Lookup::Hit(b"new".to_vec()));
         }
