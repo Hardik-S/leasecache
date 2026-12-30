@@ -68,3 +68,10 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 - **The request itself never waits at the server.** The leases in its answer would run down meanwhile, with nobody knowing that they were given.
 - **It still reads the database one key at a time,** as faultline's client has no read of many. So this makes hits cheap, not misses.
 - **An answer that would outgrow a frame ends early,** and the client asks for the rest one by one. Leaving out a hit costs nothing, as looking it up handed out no lease.
+
+## L13. A page's misses are one database read and one fill request (replaces the 4th point of L12)
+- **The database read comes after all the leases,** so L2 holds for each key: the read sees every write whose delete came before the lease.
+- **One fill request carries every key with its lease,** and each lease is judged on its own. A delete that took one back doesn't cost the others their fill.
+- **The leases are held for one read,** not for as many as the page has misses. So whoever waits for the last key waits less too.
+- **While the cache is down, the whole page is one database read.**
+- **A page over 4 MiB is read one key at a time.** The database refuses to send more in one answer (faultline D14).

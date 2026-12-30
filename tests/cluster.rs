@@ -76,6 +76,31 @@ fn a_read_of_many_keys_fetches_each_miss_once() {
     cluster.stop().unwrap();
 }
 
+/// Values that are too big for one answer of the database are read one at a
+/// time, and cached all the same.
+#[test]
+fn a_page_too_big_for_one_answer_is_still_read() {
+    let cluster = Cluster::start("bigpage", 10_000).unwrap();
+    let cfg = Config {
+        capacity: 8 << 20,
+        lease_time: Duration::from_secs(60),
+        stale_time: Duration::from_secs(60),
+    };
+    let cache = server::spawn(&cfg, TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+    let mut store = Store::new(cluster.client(), patient(&cache));
+    let keys: [&[u8]; 5] = [b"a", b"b", b"c", b"d", b"e"];
+    let value = vec![7; 1_000_000]; // five of them are over 4 MiB
+    for key in keys {
+        store.put(key, &value).unwrap();
+    }
+    let page = vec![Some(value); 5];
+    assert_eq!(store.get_many(&keys).unwrap(), page);
+    assert_eq!(store.get_many(&keys).unwrap(), page);
+    assert_eq!(store.db_reads, 5, "all cached");
+    cache.stop();
+    cluster.stop().unwrap();
+}
+
 /// While someone else is slow to fill one key, the rest are filled for
 /// everyone, even those that come after it.
 #[test]
