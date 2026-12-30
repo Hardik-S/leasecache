@@ -1,5 +1,5 @@
 //! `leasecache serve --listen HOST:PORT [--capacity-mb N] [--lease-ms N]
-//! [--stale-ms N]`: runs a cache server until killed.
+//! [--stale-ms N] [--max-age-ms N]`: runs a cache server until killed.
 //!
 //! `leasecache follow --db HOST:PORT,HOST:PORT,... --cache HOST:PORT`: runs
 //! the invalidation daemon until killed, on the log of the faultline cluster
@@ -19,7 +19,7 @@ use std::thread;
 use std::time::Duration;
 
 const USAGE: &str = "usage: leasecache serve --listen HOST:PORT \
-    [--capacity-mb N] [--lease-ms N] [--stale-ms N]
+    [--capacity-mb N] [--lease-ms N] [--stale-ms N] [--max-age-ms N]
        leasecache follow --db HOST:PORT,HOST:PORT,... --cache HOST:PORT
        leasecache stats --cache HOST:PORT";
 
@@ -71,7 +71,13 @@ impl Flags<'_> {
 }
 
 fn serve(flags: &Flags) -> Result<(), String> {
-    flags.only(&["--listen", "--capacity-mb", "--lease-ms", "--stale-ms"])?;
+    flags.only(&[
+        "--listen",
+        "--capacity-mb",
+        "--lease-ms",
+        "--stale-ms",
+        "--max-age-ms",
+    ])?;
     let addr: SocketAddr = flags.need("--listen")?;
     let capacity_mb: usize = flags.get("--capacity-mb")?.unwrap_or(64);
     let cfg = Config {
@@ -80,6 +86,9 @@ fn serve(flags: &Flags) -> Result<(), String> {
             .ok_or("--capacity-mb: too large")?,
         lease_time: Duration::from_millis(flags.get("--lease-ms")?.unwrap_or(2_000)),
         stale_time: Duration::from_millis(flags.get("--stale-ms")?.unwrap_or(2_000)),
+        max_age: flags
+            .get("--max-age-ms")?
+            .map_or(Duration::MAX, Duration::from_millis),
     };
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
     let server = server::spawn(&cfg, listener).map_err(|e| e.to_string())?;

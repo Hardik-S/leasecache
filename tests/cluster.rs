@@ -10,13 +10,19 @@ use leasecache::local::Cluster;
 use leasecache::server::{self, Config, Handle};
 use leasecache::store::Store;
 use std::net::TcpListener;
+use std::thread;
 use std::time::{Duration, Instant};
 
 fn serve(addr: &str) -> Handle {
+    serve_for(addr, Duration::MAX)
+}
+
+fn serve_for(addr: &str, max_age: Duration) -> Handle {
     let cfg = Config {
         capacity: 1 << 20,
         lease_time: Duration::from_secs(60),
         stale_time: Duration::from_secs(60),
+        max_age,
     };
     server::spawn(&cfg, TcpListener::bind(addr).unwrap()).unwrap()
 }
@@ -84,6 +90,16 @@ fn malformed_cache_entries_are_read_from_the_database() {
         );
     }
     assert_eq!(store.db_reads, 4 * malformed_values.len() as u64);
+
+    // Only the leased miss may be filled, even alongside an invalid hit.
+    client.set(b"k", &[2]).unwrap();
+    assert_eq!(
+        store.get_many(&[b"missing", b"k", b"empty"]).unwrap(),
+        [None, current, Some(vec![])]
+    );
+    assert_eq!(store.db_reads, 4 * malformed_values.len() as u64 + 2);
+    assert_eq!(client.get(b"missing").unwrap(), Lookup::Hit(vec![0]));
+    assert_eq!(client.get(b"k").unwrap(), Lookup::Hit(vec![2]));
     cache.stop();
     cluster.stop().unwrap();
 }
@@ -129,6 +145,32 @@ fn a_read_of_many_keys_fetches_each_miss_once() {
     cache.stop();
     assert_eq!(store.get_many(&keys).unwrap(), values);
     assert_eq!(store.db_reads, 1 + 3 + 5);
+    cluster.stop().unwrap();
+}
+
+/// Values that are too big for one answer of the database are read one at a
+/// time, and cached all the same.
+#[test]
+fn a_page_too_big_for_one_answer_is_still_read() {
+    let cluster = Cluster::start("bigpage", 10_000).unwrap();
+    let cfg = Config {
+        capacity: 8 << 20,
+        lease_time: Duration::from_secs(60),
+        stale_time: Duration::from_secs(60),
+        max_age: Duration::MAX,
+    };
+    let cache = server::spawn(&cfg, TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+    let mut store = Store::new(cluster.client(), patient(&cache));
+    let keys: [&[u8]; 5] = [b"a", b"b", b"c", b"d", b"e"];
+    let value = vec![7; 1_000_000]; // five of them are over 4 MiB
+    for key in keys {
+        store.put(key, &value).unwrap();
+    }
+    let page = vec![Some(value); 5];
+    assert_eq!(store.get_many(&keys).unwrap(), page);
+    assert_eq!(store.get_many(&keys).unwrap(), page);
+    assert_eq!(store.db_reads, 5, "all cached");
+    cache.stop();
     cluster.stop().unwrap();
 }
 
@@ -261,6 +303,68 @@ fn the_cache_can_be_down() {
     assert_eq!(store.get(b"k").unwrap(), Some(b"v2".to_vec()));
     let maybe_stale = store.get_maybe_stale(b"k").unwrap();
     assert_eq!(maybe_stale, (Some(b"v2".to_vec()), false));
+    cluster.stop().unwrap();
+}
+
+/// With the cache gone, one read of the database serves every store that has
+/// the spare, and the next read after a write sees it.
+#[test]
+fn a_spare_takes_over_while_the_cache_is_down() {
+    let cluster = Cluster::start("spare", 10_000).unwrap();
+    let (cache, spare) = (serve("127.0.0.1:0"), serve("127.0.0.1:0"));
+    let store = || {
+        let cache = CacheClient::new(cache.addr());
+        Store::new(cluster.client(), cache).with_spare(patient(&spare))
+    };
+    let (mut a, mut b) = (store(), store());
+    a.put(b"k", b"v1").unwrap();
+    a.get(b"k").unwrap();
+    assert!(matches!(
+        patient(&spare).get(b"k").unwrap(),
+        Lookup::Miss(_)
+    ));
+    patient(&spare).flush().unwrap();
+
+    cache.stop();
+    a.put(b"k", b"v2").unwrap();
+    a.put(b"l", b"v").unwrap();
+    let page = [&b"k"[..], b"l"];
+    let expected = [Some(b"v2".to_vec()), Some(b"v".to_vec())];
+    assert_eq!(a.get_many(&page).unwrap(), expected);
+    assert_eq!(b.get_many(&page).unwrap(), expected);
+    assert_eq!(b.get(b"k").unwrap(), expected[0]);
+    assert_eq!((a.db_reads, b.db_reads), (3, 0));
+
+    b.put(b"k", b"v3").unwrap();
+    assert_eq!(a.get(b"k").unwrap(), Some(b"v3".to_vec()));
+    assert_eq!(b.get(b"k").unwrap(), Some(b"v3".to_vec()));
+    assert_eq!((a.db_reads, b.db_reads), (4, 0));
+    spare.stop();
+    cluster.stop().unwrap();
+}
+
+/// One store can't reach the cache and uses the spare. Another can, so its
+/// write isn't deleted from the spare. The first sees it once what it had
+/// cached there is too old.
+#[test]
+fn stores_that_disagree_do_so_for_max_age_at_most() {
+    let max_age = Duration::from_millis(300);
+    let cluster = Cluster::start("disagree", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let spare = serve_for("127.0.0.1:0", max_age);
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cut_off = CacheClient::new(gone.local_addr().unwrap());
+    let mut cut_off = Store::new(cluster.client(), cut_off).with_spare(patient(&spare));
+    let mut other = Store::new(cluster.client(), patient(&cache)).with_spare(patient(&spare));
+    other.put(b"k", b"v1").unwrap();
+    assert_eq!(cut_off.get(b"k").unwrap(), Some(b"v1".to_vec()));
+    let cached = Instant::now();
+    other.put(b"k", b"v2").unwrap();
+    thread::sleep(max_age.saturating_sub(cached.elapsed()));
+    assert_eq!(cut_off.get(b"k").unwrap(), Some(b"v2".to_vec()));
+    assert_eq!(cut_off.db_reads, 2, "one read per max age");
+    cache.stop();
+    spare.stop();
     cluster.stop().unwrap();
 }
 

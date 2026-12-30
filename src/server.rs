@@ -24,6 +24,8 @@ pub struct Config {
     pub lease_time: Duration,
     /// How long a deleted value can be had as stale.
     pub stale_time: Duration,
+    /// How old a value may get. `Duration::MAX` for any age.
+    pub max_age: Duration,
 }
 
 struct Inner {
@@ -81,6 +83,7 @@ pub fn spawn(cfg: &Config, listener: TcpListener) -> io::Result<Handle> {
         cfg.capacity,
         nanos(cfg.lease_time),
         nanos(cfg.stale_time),
+        nanos(cfg.max_age),
         first_token,
     );
     let shared = Arc::new(Shared {
@@ -146,10 +149,12 @@ impl Shared {
         let now = self.now();
         match request {
             Request::Get(..) => unreachable!("answered above"),
-            Request::Fill(key, token, value) => {
-                return vec![u8::from(inner.fill(&key, token, value))];
+            Request::Fill(fills) => {
+                let fill =
+                    |(key, token, value): (Vec<u8>, _, _)| inner.fill(now, &key, token, value);
+                return fills.into_iter().map(fill).map(u8::from).collect();
             }
-            Request::Set(key, value) => inner.cache.set(&key, value),
+            Request::Set(key, value) => inner.cache.set(now, &key, value),
             Request::Delete(keys) => inner.delete(now, &keys),
             Request::Follow(upto, keys) => {
                 inner.delete(now, &keys);
@@ -208,8 +213,8 @@ impl Shared {
 
 impl Inner {
     /// Fills the key, and hands the value to everyone who waits for it.
-    fn fill(&mut self, key: &[u8], token: Token, value: Vec<u8>) -> bool {
-        let taken = self.cache.fill(key, token, value.clone());
+    fn fill(&mut self, now: Nanos, key: &[u8], token: Token, value: Vec<u8>) -> bool {
+        let taken = self.cache.fill(now, key, token, value.clone());
         if taken {
             for waiter in self.waiting.remove(key).into_iter().flatten() {
                 let _ = waiter.wake.send(Some(value.clone()));
@@ -257,7 +262,7 @@ mod tests {
         let minute = 60_000_000_000;
         Arc::new(Shared {
             inner: Mutex::new(Inner {
-                cache: Cache::new(1 << 20, minute, minute, 0),
+                cache: Cache::new(1 << 20, minute, minute, Nanos::MAX, 0),
                 waiting: HashMap::new(),
                 last_waiter: 0,
             }),
@@ -298,7 +303,7 @@ mod tests {
         let shared = shared();
         let token = lease(&shared);
         let gets = wait(&shared, 3);
-        shared.answer(Request::Fill(b"k".to_vec(), token, b"v".to_vec()));
+        shared.answer(Request::Fill(vec![(b"k".to_vec(), token, b"v".to_vec())]));
         for get in gets {
             assert_eq!(get.join().unwrap(), Lookup::Hit(b"v".to_vec()));
         }
@@ -314,7 +319,7 @@ mod tests {
         let gets = wait(&shared, 3);
         shared.answer(Request::Delete(vec![b"k".to_vec()]));
         until_waiting(&shared, 2);
-        assert!(!shared.lock().fill(b"k", old, b"old".to_vec()));
+        assert!(!shared.lock().fill(0, b"k", old, b"old".to_vec()));
         let give_up = Instant::now() + LONG;
         while !gets.iter().any(JoinHandle::is_finished) {
             assert!(Instant::now() < give_up, "nobody was sent");
@@ -325,7 +330,7 @@ mod tests {
         let (Some(Lookup::Miss(token)), None) = (sent.next(), sent.next()) else {
             panic!("one get should have the lease");
         };
-        shared.answer(Request::Fill(b"k".to_vec(), token, b"new".to_vec()));
+        shared.answer(Request::Fill(vec![(b"k".to_vec(), token, b"new".to_vec())]));
         for get in rest {
             assert_eq!(get.join().unwrap(), Lookup::Hit(b"new".to_vec()));
         }
@@ -350,7 +355,7 @@ mod tests {
     #[test]
     fn a_get_of_many_ends_where_the_frame_does() {
         let shared = shared();
-        shared.lock().cache = Cache::new(4 * frame::MAX, 1, 1, 0);
+        shared.lock().cache = Cache::new(4 * frame::MAX, 1, 1, Nanos::MAX, 0);
         let big = vec![b'v'; frame::MAX / 2];
         let keys = [b"a".to_vec(), b"b".to_vec()];
         for key in &keys {

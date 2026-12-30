@@ -1,7 +1,7 @@
 //! `pages [--keys N] [--clients N] [--secs N] [--rounds N]`: each client reads
 //! pages of N keys in a loop, one key at a time or all at once, taking turns
-//! for `rounds` rounds. Prints how long a page took, with every key cached
-//! and with none.
+//! for `rounds` rounds. Prints how long a page took with every key cached,
+//! with none, and with the cache down.
 
 use leasecache::client::CacheClient;
 use leasecache::local::Cluster;
@@ -26,6 +26,7 @@ fn main() {
         capacity: 64 << 20,
         lease_time: Duration::from_secs(60),
         stale_time: Duration::from_secs(60),
+        max_age: Duration::MAX,
     };
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let cache = server::spawn(&cfg, listener).expect("start the cache");
@@ -36,11 +37,15 @@ fn main() {
     }
     println!("{clients} clients, pages of {keys} keys");
     println!("cached  way           pages     p50 ms     p99 ms");
+    // Nobody listens there any more.
+    let down = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let down = down.local_addr().expect("a bound address");
     for _ in 0..flag("--rounds", 5) {
-        for cached in [true, false] {
+        for cached in ["all", "none", "down"] {
+            let addr = if cached == "down" { down } else { cache.addr() };
             for many in [false, true] {
                 let mut took: Vec<Duration> = thread::scope(|s| {
-                    let run = || read_pages(&cluster, cache.addr(), &page, cached, many, time);
+                    let run = || read_pages(&cluster, addr, &page, cached == "none", many, time);
                     let readers: Vec<_> = (0..clients).map(|_| s.spawn(run)).collect();
                     let each = readers.into_iter().map(|r| r.join().expect("a reader"));
                     each.flatten().collect()
@@ -65,9 +70,11 @@ fn main() {
 /// No client takes a slow machine for a dead cache.
 fn store(cluster: &Cluster, addr: SocketAddr) -> Store {
     let mut cache = CacheClient::new(addr);
-    cache.timeout = Duration::from_secs(10);
+    cache.timeout = Duration::from_secs(1);
     let mut store = Store::new(cluster.client(), cache);
     store.patience = Duration::from_secs(60);
+    // The warm-up finds out that a cache is down, and no page does.
+    store.retry = Duration::from_secs(3600);
     store
 }
 
@@ -75,7 +82,7 @@ fn read_pages(
     cluster: &Cluster,
     addr: SocketAddr,
     page: &[Vec<u8>],
-    cached: bool,
+    flush: bool,
     many: bool,
     time: Duration,
 ) -> Vec<Duration> {
@@ -86,7 +93,7 @@ fn read_pages(
     let mut took = Vec::new();
     let end = Instant::now() + time;
     while Instant::now() < end {
-        if !cached {
+        if flush {
             flusher.flush().expect("flush");
         }
         let start = Instant::now();

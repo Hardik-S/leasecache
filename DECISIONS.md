@@ -7,7 +7,7 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 - **No stale set sticks.** Once the invalidation for a write has reached the cache, no value older than that write is cached.
 - **A hot key's misses don't become a herd.** While one client fetches a missing key, the others wait for it or take a value marked stale.
 
-**Out of scope:** pools, regional replication, the gutter (standby servers for failed ones), UDP gets, slab allocation, and being production-ready.
+**Out of scope:** pools, regional replication, UDP gets, slab allocation, and being production-ready.
 
 ## L2. Look-aside, and what the store must give
 - A read asks the cache, and on a miss reads the database and fills the cache. A write goes to the database, then deletes the key from the cache. The cache never writes to the database.
@@ -48,7 +48,7 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 ## L9. A cache that fails is left alone for a second (extends L2)
 - **After an error, a store's reads go straight to the database for 1 s.** A cache that hangs costs a timeout (200 ms) each time it is asked, and without this every read would pay it.
 - **Writes still try to delete the key every time.** Other clients may be reading from that cache. So writes stay slow while it hangs.
-- **What it costs:** the database gets these reads, with no lease to hold back a herd, and one slow answer is enough to start it. The paper sends them to spare cache servers, the gutter, which is out of scope here (L1).
+- **What it costs:** the database gets these reads, with no lease to hold back a herd, and one slow answer is enough to start it. A store with a spare server sends them there (L14).
 
 ## L10. Every write goes to the database, then deletes the key (extends L2)
 - **Put, delete and cas share one path,** and the delete is sent whatever the database answered. After an error nobody knows whether the write took effect.
@@ -68,3 +68,17 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 - **The request itself never waits at the server.** The leases in its answer would run down meanwhile, with nobody knowing that they were given.
 - **It still reads the database one key at a time,** as faultline's client has no read of many. So this makes hits cheap, not misses.
 - **An answer that would outgrow a frame ends early,** and the client asks for the rest one by one. Leaving out a hit costs nothing, as looking it up handed out no lease.
+
+## L13. A page's misses are one database read and one fill request (replaces the 4th point of L12)
+- **The database read comes after all the leases,** so L2 holds for each key: the read sees every write whose delete came before the lease.
+- **One fill request carries every key with its lease,** and each lease is judged on its own. A delete that took one back doesn't cost the others their fill.
+- **The leases are held for one read,** not for as many as the page has misses. So whoever waits for the last key waits less too.
+- **While the cache is down, the whole page is one database read.**
+- **A page over 4 MiB is read one key at a time.** The database refuses to send more in one answer (faultline D14).
+
+## L14. While the cache fails, a store may use a spare server (extends L9, and L1's scope)
+- **It is another cache server, which only the store treats differently.** The paper's gutter (section 3.3). It gives out leases too, so one reader of a hot key goes to the database and the rest wait.
+- **A write deletes from the spare only if it couldn't delete from the cache.** While the cache works, a write costs no extra round trip. The other way, deleting from both every time, would make every write pay for a server that is almost never read.
+- **Stores can disagree about whether the cache is down.** One that reaches it doesn't delete from the spare, so one that doesn't may read the old value there. `--max-age-ms` on the spare limits for how long. The daemon doesn't know the spare either, so the same limit covers a writer that dies before its delete.
+- **The age counts from the lease, not the fill.** The holder read the value after it got the lease, so no value is handed out that was overwritten longer ago than the max age. A fill that comes later than that is refused, since those who wait would get it.
+- **The spare takes the load, not the cache's place for good.** Each store tries the cache again every second, and goes back to it when it answers.

@@ -26,8 +26,9 @@ fn command(args: &[&str]) -> Command {
 }
 
 /// A cache server on `addr`. With port 0, the system picks one.
-fn serve(addr: &str) -> (Running, SocketAddr) {
+fn serve(addr: &str, extra: &[&str]) -> (Running, SocketAddr) {
     let mut server = command(&["serve", "--listen", addr, "--lease-ms", "60000"])
+        .args(extra)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -40,7 +41,7 @@ fn serve(addr: &str) -> (Running, SocketAddr) {
 
 #[test]
 fn serve_runs_a_cache_and_stats_reads_its_counts() {
-    let (_server, addr) = serve("127.0.0.1:0");
+    let (_server, addr) = serve("127.0.0.1:0", &[]);
     let mut client = CacheClient::new(addr);
     let Lookup::Miss(token) = client.get(b"k").unwrap() else {
         panic!("the cache is empty");
@@ -54,6 +55,15 @@ fn serve_runs_a_cache_and_stats_reads_its_counts() {
     let counts = String::from_utf8(output.stdout).unwrap();
     let expected = "hits 1\nmisses 1\nwaits 0\nstale 0\nfills 1\nrefused 0\nevictions 0\n";
     assert_eq!(counts, expected);
+}
+
+#[test]
+fn serve_drops_values_over_the_max_age() {
+    let (_server, addr) = serve("127.0.0.1:0", &["--max-age-ms", "20"]);
+    let mut client = CacheClient::new(addr);
+    client.set(b"k", b"v").unwrap();
+    thread::sleep(Duration::from_millis(20));
+    assert!(matches!(client.get(b"k").unwrap(), Lookup::Miss(_)));
 }
 
 /// Each of these says what is wrong, rather than run with a default.
@@ -81,7 +91,7 @@ fn bad_flags_are_refused() {
 fn follow_deletes_what_was_written() {
     let cluster = Cluster::start("follow", 10_000).unwrap();
     let mut db = cluster.client();
-    let (server, addr) = serve("127.0.0.1:0");
+    let (server, addr) = serve("127.0.0.1:0", &[]);
     drop(server);
     let nodes: Vec<String> = cluster.addrs().iter().map(SocketAddr::to_string).collect();
     let (nodes, cache) = (nodes.join(","), addr.to_string());
@@ -92,7 +102,7 @@ fn follow_deletes_what_was_written() {
     let failed = log.next().unwrap().unwrap();
     assert!(failed.ends_with("trying again"), "{failed}");
 
-    let (_server, _) = serve(&cache);
+    let (_server, _) = serve(&cache, &[]);
     let mut client = CacheClient::new(addr);
     assert_eq!(log.next().unwrap().unwrap(), "leasecache: following again");
     client.set(b"k", b"old").unwrap();

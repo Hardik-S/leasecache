@@ -20,7 +20,7 @@ dependencies = [
 [[package]]
 name = "fl-env"
 version = "0.1.0"
-source = "git+https://github.com/Hardik-S/faultline?rev=535acbe3d52b1d5a63eb713a47e9ea2edf81bc48#535acbe3d52b1d5a63eb713a47e9ea2edf81bc48"
+source = "git+https://github.com/Hardik-S/faultline?rev=8b0de8106782ded3a5888cf56cd4c1d5e7f1ebef#8b0de8106782ded3a5888cf56cd4c1d5e7f1ebef"
 dependencies = [
  "rand_core",
 ]
@@ -28,7 +28,7 @@ dependencies = [
 [[package]]
 name = "fl-kv"
 version = "0.1.0"
-source = "git+https://github.com/Hardik-S/faultline?rev=535acbe3d52b1d5a63eb713a47e9ea2edf81bc48#535acbe3d52b1d5a63eb713a47e9ea2edf81bc48"
+source = "git+https://github.com/Hardik-S/faultline?rev=8b0de8106782ded3a5888cf56cd4c1d5e7f1ebef#8b0de8106782ded3a5888cf56cd4c1d5e7f1ebef"
 dependencies = [
  "fl-raft",
 ]
@@ -36,7 +36,7 @@ dependencies = [
 [[package]]
 name = "fl-raft"
 version = "0.1.0"
-source = "git+https://github.com/Hardik-S/faultline?rev=535acbe3d52b1d5a63eb713a47e9ea2edf81bc48#535acbe3d52b1d5a63eb713a47e9ea2edf81bc48"
+source = "git+https://github.com/Hardik-S/faultline?rev=8b0de8106782ded3a5888cf56cd4c1d5e7f1ebef#8b0de8106782ded3a5888cf56cd4c1d5e7f1ebef"
 dependencies = [
  "fl-env",
  "fl-storage",
@@ -45,7 +45,7 @@ dependencies = [
 [[package]]
 name = "fl-server"
 version = "0.1.0"
-source = "git+https://github.com/Hardik-S/faultline?rev=535acbe3d52b1d5a63eb713a47e9ea2edf81bc48#535acbe3d52b1d5a63eb713a47e9ea2edf81bc48"
+source = "git+https://github.com/Hardik-S/faultline?rev=8b0de8106782ded3a5888cf56cd4c1d5e7f1ebef#8b0de8106782ded3a5888cf56cd4c1d5e7f1ebef"
 dependencies = [
  "fl-env",
  "fl-kv",
@@ -57,7 +57,7 @@ dependencies = [
 [[package]]
 name = "fl-storage"
 version = "0.1.0"
-source = "git+https://github.com/Hardik-S/faultline?rev=535acbe3d52b1d5a63eb713a47e9ea2edf81bc48#535acbe3d52b1d5a63eb713a47e9ea2edf81bc48"
+source = "git+https://github.com/Hardik-S/faultline?rev=8b0de8106782ded3a5888cf56cd4c1d5e7f1ebef#8b0de8106782ded3a5888cf56cd4c1d5e7f1ebef"
 dependencies = [
  "crc32c",
  "fl-env",

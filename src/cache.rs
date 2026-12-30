@@ -41,12 +41,13 @@ pub struct Stats {
 
 #[derive(Clone)]
 enum State {
-    Cached(Vec<u8>),
+    /// The value, and when to stop handing it out.
+    Cached(Vec<u8>, Nanos),
     Missing {
         /// The deleted value, and when to stop handing it out.
         stale: Option<(Vec<u8>, Nanos)>,
-        /// Whoever holds this token may fill the key. From the time beside
-        /// it on, the next miss gets a new one instead.
+        /// Whoever holds this token may fill the key. Beside it is when it
+        /// was given: `lease_time` later, the next miss gets a new one.
         lease: Option<(Token, Nanos)>,
     },
 }
@@ -69,6 +70,7 @@ pub struct Cache {
     capacity: usize,
     lease_time: Nanos,
     stale_time: Nanos,
+    max_age: Nanos,
     last_token: Token,
     /// See `follow`.
     followed: u64,
@@ -77,7 +79,7 @@ pub struct Cache {
 
 fn cost(key: &[u8], state: &State) -> usize {
     let value = match state {
-        State::Cached(value) => value.len(),
+        State::Cached(value, _) => value.len(),
         State::Missing { stale, .. } => stale.as_ref().map_or(0, |(value, _)| value.len()),
     };
     // The key is held twice, in `slots` and in `order`.
@@ -87,19 +89,28 @@ fn cost(key: &[u8], state: &State) -> usize {
 impl Cache {
     /// A cache that holds at most `capacity` bytes. If the client that got a
     /// key's lease hasn't filled it within `lease_time`, another gets one.
-    /// A deleted value can be had, as stale, for `stale_time`.
+    /// A deleted value can be had, as stale, for `stale_time`. A value is
+    /// handed out for `max_age`, counted from before it was read (L14).
     /// Tokens count up from
     /// `first_token`, which a server picks at random: after a restart, no
     /// token from before may be given out again (L3).
-    pub fn new(capacity: usize, lease_time: Nanos, stale_time: Nanos, first_token: Token) -> Cache {
+    pub fn new(
+        capacity: usize,
+        lease_time: Nanos,
+        stale_time: Nanos,
+        max_age: Nanos,
+        first_token: Token,
+    ) -> Cache {
         Cache {
             slots: HashMap::new(),
             order: BTreeMap::new(),
             uses: 0,
             bytes: 0,
             capacity,
-            lease_time,
+            // Past the max age its fill would be refused.
+            lease_time: lease_time.min(max_age),
             stale_time,
+            max_age,
             last_token: first_token,
             followed: 0,
             stats: Stats::default(),
@@ -111,14 +122,14 @@ impl Cache {
     }
 
     pub fn get(&mut self, now: Nanos, key: &[u8]) -> Lookup {
-        if let Some(value) = self.touch(key) {
+        if let Some(value) = self.touch(now, key) {
             self.stats.hits += 1;
             return Lookup::Hit(value);
         }
         let stale = match self.state(key) {
             Some(State::Missing { stale, lease }) => {
                 let stale = stale.clone().filter(|(_, until)| now < *until);
-                if lease.is_some_and(|(_, until)| now < until) {
+                if lease.is_some_and(|(_, given)| now < given.saturating_add(self.lease_time)) {
                     match stale {
                         Some(_) => self.stats.stale += 1,
                         None => self.stats.waits += 1,
@@ -131,7 +142,7 @@ impl Cache {
         };
         self.stats.misses += 1;
         self.last_token = self.last_token.wrapping_add(1);
-        let lease = Some((self.last_token, now.saturating_add(self.lease_time)));
+        let lease = Some((self.last_token, now));
         self.put(key, State::Missing { stale, lease });
         Lookup::Miss(self.last_token)
     }
@@ -140,12 +151,16 @@ impl Cache {
         self.slots.get(key).map(|slot| &slot.state)
     }
 
-    /// The value, if it is cached, which makes the key the last to go.
-    fn touch(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+    /// The value, if it is cached and not too old, which makes the key the
+    /// last to go.
+    fn touch(&mut self, now: Nanos, key: &[u8]) -> Option<Vec<u8>> {
         let slot = self.slots.get_mut(key)?;
-        let State::Cached(value) = &slot.state else {
+        let State::Cached(value, until) = &slot.state else {
             return None;
         };
+        if now >= *until {
+            return None;
+        }
         let key = self.order.remove(&slot.used).expect("every slot is in it");
         self.uses += 1;
         slot.used = self.uses;
@@ -154,27 +169,30 @@ impl Cache {
     }
 
     /// Caches what the holder of `token` read, unless the token is no longer
-    /// the key's: a delete since then means that the value may be old.
+    /// the key's: a delete since then means that the value may be old. So
+    /// does a lease from longer ago than the max age.
     /// Returns whether it was taken.
-    pub fn fill(&mut self, key: &[u8], token: Token, value: Vec<u8>) -> bool {
-        let current = match self.state(key) {
-            Some(State::Missing { lease, .. }) => lease.is_some_and(|(t, _)| t == token),
-            _ => false,
+    pub fn fill(&mut self, now: Nanos, key: &[u8], token: Token, value: Vec<u8>) -> bool {
+        let given = match self.state(key) {
+            Some(State::Missing { lease, .. }) => lease.filter(|(t, _)| *t == token),
+            _ => None,
         };
-        if current {
+        let given = given.filter(|(_, at)| now < at.saturating_add(self.max_age));
+        if let Some((_, given)) = given {
             self.stats.fills += 1;
-            self.set(key, value);
+            // The holder read it after it got the lease.
+            self.set(given, key, value);
         } else {
             self.stats.refused += 1;
         }
-        current
+        given.is_some()
     }
 
     /// Caches `value` whatever happened before, as memcached's plain set
     /// does, so it can cache one that is already out of date. It is here to
     /// compare leases with.
-    pub fn set(&mut self, key: &[u8], value: Vec<u8>) {
-        self.put(key, State::Cached(value));
+    pub fn set(&mut self, now: Nanos, key: &[u8], value: Vec<u8>) {
+        self.put(key, State::Cached(value, now.saturating_add(self.max_age)));
     }
 
     /// The key was written: voids its lease, and keeps its value only as
@@ -184,7 +202,7 @@ impl Cache {
             return;
         };
         let stale = match &mut slot.state {
-            State::Cached(value) => {
+            State::Cached(value, _) => {
                 let until = now.saturating_add(self.stale_time);
                 Some((std::mem::take(value), until))
             }
@@ -251,7 +269,7 @@ mod tests {
     const STALE: Nanos = 5;
 
     fn cache(capacity: usize) -> Cache {
-        Cache::new(capacity, LEASE, STALE, 0)
+        Cache::new(capacity, LEASE, STALE, Nanos::MAX, 0)
     }
 
     fn miss(c: &mut Cache, key: &[u8]) -> Token {
@@ -269,12 +287,12 @@ mod tests {
     /// longest, which is not the one that was set first.
     #[test]
     fn the_least_recently_used_key_goes_first() {
-        let mut c = cache(3 * cost(b"a", &State::Cached(b"1".to_vec())));
+        let mut c = cache(3 * cost(b"a", &State::Cached(b"1".to_vec(), 0)));
         for key in [b"a", b"b", b"c"] {
-            c.set(key, b"1".to_vec());
+            c.set(0, key, b"1".to_vec());
         }
         assert_eq!(c.get(0, b"a"), hit(b"1"));
-        c.set(b"d", b"1".to_vec());
+        c.set(0, b"d", b"1".to_vec());
         for key in [b"a", b"c", b"d"] {
             assert_eq!(c.get(0, key), hit(b"1"));
         }
@@ -291,10 +309,10 @@ mod tests {
             let value = vec![0; i * 31 % 400];
             match i % 5 {
                 0 => c.delete(i as Nanos, &key),
-                1 | 2 => c.set(&key, value),
+                1 | 2 => c.set(0, &key, value),
                 _ => {
                     if let Lookup::Miss(token) = c.get(i as Nanos, &key) {
-                        c.fill(&key, token, value);
+                        c.fill(0, &key, token, value);
                     }
                 }
             }
@@ -309,8 +327,8 @@ mod tests {
     #[test]
     fn a_value_too_big_to_keep_still_replaces_the_old_one() {
         let mut c = cache(500);
-        c.set(b"k", b"old".to_vec());
-        c.set(b"k", vec![0; 500]);
+        c.set(0, b"k", b"old".to_vec());
+        c.set(0, b"k", vec![0; 500]);
         miss(&mut c, b"k");
     }
 
@@ -318,10 +336,13 @@ mod tests {
     fn a_lease_fills_its_key_once() {
         let mut c = cache(1000);
         let token = miss(&mut c, b"k");
-        assert!(!c.fill(b"other", token, b"v".to_vec()), "bound to its key");
-        assert!(c.fill(b"k", token, b"v".to_vec()));
+        assert!(
+            !c.fill(0, b"other", token, b"v".to_vec()),
+            "bound to its key"
+        );
+        assert!(c.fill(0, b"k", token, b"v".to_vec()));
         assert_eq!(c.get(0, b"k"), hit(b"v"));
-        assert!(!c.fill(b"k", token, b"w".to_vec()), "used up");
+        assert!(!c.fill(0, b"k", token, b"w".to_vec()), "used up");
         assert_eq!(c.get(0, b"k"), hit(b"v"));
     }
 
@@ -333,10 +354,10 @@ mod tests {
         let mut c = cache(1000);
         let old = miss(&mut c, b"k");
         c.delete(0, b"k");
-        assert!(!c.fill(b"k", old, b"v1".to_vec()));
+        assert!(!c.fill(0, b"k", old, b"v1".to_vec()));
         let new = miss(&mut c, b"k");
-        assert!(!c.fill(b"k", old, b"v1".to_vec()));
-        assert!(c.fill(b"k", new, b"v2".to_vec()));
+        assert!(!c.fill(0, b"k", old, b"v1".to_vec()));
+        assert!(c.fill(0, b"k", new, b"v2".to_vec()));
         assert_eq!(c.get(0, b"k"), hit(b"v2"));
     }
 
@@ -344,12 +365,12 @@ mod tests {
     #[test]
     fn a_flush_leaves_nothing() {
         let mut c = cache(1000);
-        c.set(b"cached", b"v".to_vec());
-        c.set(b"stale", b"v".to_vec());
+        c.set(0, b"cached", b"v".to_vec());
+        c.set(0, b"stale", b"v".to_vec());
         c.delete(0, b"stale");
         let token = miss(&mut c, b"leased");
         c.flush();
-        assert!(!c.fill(b"leased", token, b"v".to_vec()));
+        assert!(!c.fill(0, b"leased", token, b"v".to_vec()));
         for key in [&b"cached"[..], b"stale", b"leased"] {
             assert_ne!(miss(&mut c, key), token);
             assert_eq!(c.get(0, key), Lookup::Wait(None));
@@ -362,9 +383,9 @@ mod tests {
     fn eviction_voids_the_lease() {
         let mut c = cache(300);
         let token = miss(&mut c, b"k");
-        c.set(b"big", vec![0; 150]);
+        c.set(0, b"big", vec![0; 150]);
         c.delete(0, b"k");
-        assert!(!c.fill(b"k", token, b"v1".to_vec()));
+        assert!(!c.fill(0, b"k", token, b"v1".to_vec()));
         assert_eq!(c.get(0, b"big"), hit(&[0; 150]));
     }
 
@@ -382,8 +403,8 @@ mod tests {
             panic!("the lease ran out");
         };
         assert_eq!(c.get(LEASE, b"k"), Lookup::Wait(None));
-        assert!(!c.fill(b"k", first, b"late".to_vec()));
-        assert!(c.fill(b"k", second, b"v".to_vec()));
+        assert!(!c.fill(0, b"k", first, b"late".to_vec()));
+        assert!(c.fill(0, b"k", second, b"v".to_vec()));
         assert_eq!(c.get(LEASE, b"k"), hit(b"v"));
     }
 
@@ -404,7 +425,7 @@ mod tests {
     #[test]
     fn a_deleted_value_is_served_as_stale_for_a_while() {
         let mut c = cache(1000);
-        c.set(b"k", b"v1".to_vec());
+        c.set(0, b"k", b"v1".to_vec());
         c.delete(0, b"k");
         miss(&mut c, b"k");
         let stale = Lookup::Wait(Some(b"v1".to_vec()));
@@ -415,8 +436,39 @@ mod tests {
         };
         assert_eq!(c.get(STALE - 1, b"k"), stale);
         assert_eq!(c.get(STALE, b"k"), Lookup::Wait(None));
-        assert!(c.fill(b"k", token, b"v3".to_vec()));
+        assert!(c.fill(0, b"k", token, b"v3".to_vec()));
         assert_eq!(c.get(STALE, b"k"), hit(b"v3"));
+    }
+
+    /// A value's age counts from its lease, since it was read after that.
+    /// Once it is too old, one client fetches it again.
+    #[test]
+    fn a_value_is_handed_out_until_its_max_age() {
+        let mut c = Cache::new(1000, LEASE, STALE, 20, 0);
+        let token = miss(&mut c, b"k");
+        assert!(c.fill(0, b"k", token, b"v1".to_vec()));
+        c.set(3, b"set", b"v".to_vec());
+        assert_eq!(c.get(19, b"k"), hit(b"v1"));
+        let Lookup::Miss(token) = c.get(20, b"k") else {
+            panic!("too old");
+        };
+        assert_eq!(c.get(21, b"k"), Lookup::Wait(None));
+        assert!(c.fill(0, b"k", token, b"v2".to_vec()));
+        assert_eq!(c.get(39, b"k"), hit(b"v2"));
+        assert_eq!(c.get(22, b"set"), hit(b"v"));
+        assert!(matches!(c.get(23, b"set"), Lookup::Miss(_)));
+    }
+
+    /// Those who wait get the value straight from the fill, so one that is
+    /// too old already is refused. The next miss gets a lease though this one
+    /// had time left.
+    #[test]
+    fn a_fill_can_come_too_late_for_the_max_age() {
+        let mut c = Cache::new(1000, 50, STALE, 20, 0);
+        let token = miss(&mut c, b"k");
+        assert_eq!(c.get(19, b"k"), Lookup::Wait(None));
+        assert!(!c.fill(20, b"k", token, b"v1".to_vec()));
+        assert!(matches!(c.get(20, b"k"), Lookup::Miss(_)));
     }
 
     /// One of each, and a flush, which doesn't reset the counts.
@@ -426,16 +478,16 @@ mod tests {
         let old = miss(&mut c, b"k"); // miss
         c.get(0, b"k"); // wait
         c.delete(0, b"k");
-        c.fill(b"k", old, b"v1".to_vec()); // refused
+        c.fill(0, b"k", old, b"v1".to_vec()); // refused
         let new = miss(&mut c, b"k"); // miss
-        c.fill(b"k", new, b"v2".to_vec()); // fill
+        c.fill(0, b"k", new, b"v2".to_vec()); // fill
         c.get(0, b"k"); // hit
         c.delete(0, b"k");
         miss(&mut c, b"k"); // miss
         for _ in 0..4 {
             c.get(0, b"k"); // stale
         }
-        c.set(b"big", vec![0; 380]); // eviction
+        c.set(0, b"big", vec![0; 380]); // eviction
         c.flush();
         let expected = Stats {
             hits: 1,

@@ -44,6 +44,19 @@ This is where plain sets go wrong: a reader fetches a value, a write and its del
 
 **A second series**, on the same machine when it was slower, had the same order. Plain sets went to the database 24–44 times per write with a pause and 17–23 without one. None of its plain reads were stale: whether a set loses the race is down to timing, so a run without stale reads doesn't show that plain sets are safe.
 
+## With the cache down
+
+The same 64 readers with a write every 50 ms, but nothing answers at the cache's address. **Without a spare**, each reader goes to the database. **With a spare** (L14), it goes to another cache server, whose values live for 1 s at most. The median of three 2 s runs.
+
+| | Reads/s | Database reads/s | Database reads per write | Stale reads | p50 | p99 |
+|---|---|---|---|---|---|---|
+| Without a spare | 7,126 | 7,126 | 1,782 | 0 | 1.85 ms | 15.6 ms |
+| With a spare | 8,822 | **4.5** | **1.1** | 0 | 0.44 ms | 5.1 ms |
+
+There are only 8 writes in a run, not 36: each one waits for the 200 ms timeout of a delete the cache doesn't answer (L9). So compare the database reads per second first.
+
+No read was stale because all these stores agree that the cache is down. When they don't, the ones on the spare can be up to its max age behind.
+
 ## Waiting at the server, before and after
 
 A reader without the lease first asked again every 2 ms ([#13](https://github.com/Hardik-S/leasecache/issues/13)). By then the value had often been filled and deleted again. Now the cache holds the request and answers it when the value is filled. The old and the new program took turns, three rounds each, in the second series:
