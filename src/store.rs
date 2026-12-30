@@ -70,7 +70,9 @@ impl Store {
     /// waits for the others (L12).
     pub fn get_many(&mut self, keys: &[&[u8]]) -> io::Result<Vec<Option<Vec<u8>>>> {
         let asked = keys.iter().map(|key| key.to_vec()).collect();
-        let found = self.ask(|cache| cache.get_many(asked)).unwrap_or_default();
+        let Some(found) = self.ask(|cache| cache.get_many(asked)) else {
+            return self.read_db_many(keys.iter().copied());
+        };
         let mut values = vec![None; keys.len()];
         let (mut missed, mut later) = (Vec::new(), Vec::new());
         let mut found = found.into_iter();
