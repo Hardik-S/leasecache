@@ -70,4 +70,4 @@ An evicted slot takes its lease along, and the fill is refused. That is safe and
 ## What it doesn't do
 - **More than one cache server.** There is no pool and no hashing of keys to servers. A fleet needs that, and with it the case of two clients that disagree on where a key lives.
 - **Bound staleness while the daemon can't reach the cache.** If clients still can, old values stay until it is back. The paper has the same gap.
-- **Hold back a herd while the cache is down, without a spare server.** Then those reads go to the database with nothing in between. With one, they go there (L14), and a value on it can be out of date for as long as its `--max-age-ms`.
+- **Hold back a herd while the cache is down, without a spare server.** Then those reads go to the database with nothing in between. With one, they go there (L14), and a value on it can be out of date for as long as its `--max-age-ms`. `tests/spare.rs` checks that limit over every interleaving of a small case.
