@@ -11,6 +11,7 @@ Memcache leases and log-driven invalidation, from *Scaling Memcache at Facebook*
 
 ## What is checked
 - `tests/races.rs` runs every interleaving of two clients, two writes and the daemon, with a lease that expires, an eviction or a cache restart at any point: about 200,000 runs for each. No value older than a write may stay cached once that write's delete has arrived. Plain sets, tokens that start over after a restart, and lagging database reads each have to break this, or the check is worth nothing.
+- `tests/spare.rs` does the same for a server with a max age (L14), where a write may never be deleted: two clients, a write, a late delete and the clock. Nothing may be handed out, stale values included, once it was overwritten a max age ago. This found a bug: a delete used to give a value more time (#35).
 - `tests/cluster.rs` runs the client and the daemon with a real cluster: a writer that dies before its delete, a cas that expected a stale value, a lease holder that dies, a cache that is down, a daemon that is replaced, and a log that was compacted away.
 - `tests/herd.rs` is a short run of the hot-key experiment: with leases, at most one database read for each value, and nothing stale that isn't marked.
 - `tests/binary.rs` runs the `leasecache` binary as processes, including a daemon that starts before its cache does.

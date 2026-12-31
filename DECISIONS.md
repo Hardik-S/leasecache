@@ -12,6 +12,7 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 ## L2. Look-aside, and what the store must give
 - A read asks the cache, and on a miss reads the database and fills the cache. A write goes to the database, then deletes the key from the cache. The cache never writes to the database.
 - **This leans on faultline's reads being linearizable.** A client that gets a lease reads the database after that, so it sees every write committed before the lease was given. With a lagging read replica that is false, and a lease would protect nothing (the paper needs remote markers for that case).
+- **Any node may answer.** A faultline follower asks the leader for the index to read at (faultline D16), so its answers are linearizable too. A follower that answered from its own state would be the lagging read above.
 
 ## L3. Leases
 - A miss may return a lease: a token bound to the key. Only a fill that carries the key's current token is taken.
@@ -81,4 +82,5 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 - **A write deletes from the spare only if it couldn't delete from the cache.** While the cache works, a write costs no extra round trip. The other way, deleting from both every time, would make every write pay for a server that is almost never read.
 - **Stores can disagree about whether the cache is down.** One that reaches it doesn't delete from the spare, so one that doesn't may read the old value there. `--max-age-ms` on the spare limits for how long. The daemon doesn't know the spare either, so the same limit covers a writer that dies before its delete.
 - **The age counts from the lease, not the fill.** The holder read the value after it got the lease, so no value is handed out that was overwritten longer ago than the max age. A fill that comes later than that is refused, since those who wait would get it.
+- **A stale value (L4) keeps the same limit.** The delete that makes it stale can come long after the write that overwrote it, from a store that disagreed.
 - **The spare takes the load, not the cache's place for good.** Each store tries the cache again every second, and goes back to it when it answers.
