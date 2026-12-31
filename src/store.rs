@@ -65,7 +65,7 @@ impl Store {
         loop {
             let left = give_up.saturating_duration_since(Instant::now());
             match self.lookup(key, left.min(WAIT)) {
-                Some(Lookup::Hit(cached)) => return Ok(decode(&cached)),
+                Some(Lookup::Hit(cached)) => return self.decode_or_read(key, &cached),
                 Some(Lookup::Miss(token)) => return self.fetch(key, token),
                 Some(Lookup::Wait(_)) if Instant::now() < give_up => {}
                 Some(Lookup::Wait(_)) | None => return self.read_db(key),
@@ -77,11 +77,15 @@ impl Store {
     /// value from before the last write, if that is still around. The bool
     /// says whether it did (L4).
     pub fn get_maybe_stale(&mut self, key: &[u8]) -> io::Result<(Option<Vec<u8>>, bool)> {
-        match self.lookup(key, Duration::ZERO) {
-            Some(Lookup::Hit(cached)) => Ok((decode(&cached), false)),
-            Some(Lookup::Miss(token)) => Ok((self.fetch(key, token)?, false)),
-            Some(Lookup::Wait(Some(stale))) => Ok((decode(&stale), true)),
-            Some(Lookup::Wait(None)) | None => Ok((self.get(key)?, false)),
+        let (cached, stale) = match self.lookup(key, Duration::ZERO) {
+            Some(Lookup::Hit(cached)) => (cached, false),
+            Some(Lookup::Miss(token)) => return Ok((self.fetch(key, token)?, false)),
+            Some(Lookup::Wait(Some(stale))) => (stale, true),
+            Some(Lookup::Wait(None)) | None => return Ok((self.get(key)?, false)),
+        };
+        match decode(&cached) {
+            Ok(value) => Ok((value, stale)),
+            Err(()) => Ok((self.read_db(key)?, false)),
         }
     }
 
@@ -101,8 +105,12 @@ impl Store {
         let mut found = found.into_iter();
         for (i, value) in values.iter_mut().enumerate() {
             match found.next() {
-                Some(Lookup::Hit(cached)) => *value = decode(&cached),
-                Some(Lookup::Miss(token)) => missed.push((i, token)),
+                Some(Lookup::Hit(cached)) => match decode(&cached) {
+                    Ok(decoded) => *value = decoded,
+                    // Read invalid hits in the same batch, but we have no lease to fill them.
+                    Err(()) => missed.push((i, None)),
+                },
+                Some(Lookup::Miss(token)) => missed.push((i, Some(token))),
                 Some(Lookup::Wait(_)) | None => later.push(i),
             }
         }
@@ -111,10 +119,14 @@ impl Store {
             let read = self.read_db_many(missed.iter().map(|&(i, _)| keys[i]))?;
             let mut fills = Vec::new();
             for ((i, token), value) in missed.into_iter().zip(read) {
-                fills.push((keys[i].to_vec(), token, encode(value.as_deref())));
+                if let Some(token) = token {
+                    fills.push((keys[i].to_vec(), token, encode(value.as_deref())));
+                }
                 values[i] = value;
             }
-            self.ask_one(self.using, |cache| cache.fill_many(fills));
+            if !fills.is_empty() {
+                self.ask_one(self.using, |cache| cache.fill_many(fills));
+            }
         }
         for i in later {
             values[i] = self.get(keys[i])?;
@@ -211,6 +223,10 @@ impl Store {
         Ok(value)
     }
 
+    fn decode_or_read(&mut self, key: &[u8], cached: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        decode(cached).or_else(|_| self.read_db(key))
+    }
+
     fn read_db(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.db_reads += 1;
         self.db.get(key)
@@ -243,9 +259,12 @@ fn encode(value: Option<&[u8]>) -> Vec<u8> {
     }
 }
 
-fn decode(cached: &[u8]) -> Option<Vec<u8>> {
-    match cached.split_first() {
-        Some((1, value)) => Some(value.to_vec()),
-        _ => None,
+/// Only an exact negative entry can establish absence. Invalid bytes tell
+/// us nothing about the key, so the caller must consult the database.
+fn decode(cached: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    match cached {
+        [0] => Ok(None),
+        [1, value @ ..] => Ok(Some(value.to_vec())),
+        _ => Err(()),
     }
 }

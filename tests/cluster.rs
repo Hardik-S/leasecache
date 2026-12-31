@@ -58,6 +58,72 @@ fn reads_are_cached_and_writes_are_seen() {
     cluster.stop().unwrap();
 }
 
+#[test]
+fn malformed_cache_entries_are_read_from_the_database() {
+    let cluster = Cluster::start("malformed", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let mut client = patient(&cache);
+    let mut store = Store::new(cluster.client(), patient(&cache));
+    store.put(b"k", b"current").unwrap();
+    let current = Some(b"current".to_vec());
+
+    let malformed_values: &[&[u8]] = &[&[], &[0, 1], &[2]];
+    for malformed in malformed_values {
+        client.set(b"k", malformed).unwrap();
+        client.set(b"absent", &[0]).unwrap();
+        client.set(b"empty", &[1]).unwrap();
+        assert_eq!(
+            store.get_many(&[b"absent", b"k", b"empty"]).unwrap(),
+            [None, current.clone(), Some(vec![])]
+        );
+        assert_eq!(store.get(b"k").unwrap(), current);
+        assert_eq!(
+            store.get_maybe_stale(b"k").unwrap(),
+            (current.clone(), false)
+        );
+
+        client.delete(vec![b"k".to_vec()]).unwrap();
+        assert!(matches!(client.get(b"k").unwrap(), Lookup::Miss(_)));
+        assert_eq!(
+            store.get_maybe_stale(b"k").unwrap(),
+            (current.clone(), false)
+        );
+    }
+    assert_eq!(store.db_reads, 4 * malformed_values.len() as u64);
+
+    // Only the leased miss may be filled, even alongside an invalid hit.
+    client.set(b"k", &[2]).unwrap();
+    assert_eq!(
+        store.get_many(&[b"missing", b"k", b"empty"]).unwrap(),
+        [None, current, Some(vec![])]
+    );
+    assert_eq!(store.db_reads, 4 * malformed_values.len() as u64 + 2);
+    assert_eq!(client.get(b"missing").unwrap(), Lookup::Hit(vec![0]));
+    assert_eq!(client.get(b"k").unwrap(), Lookup::Hit(vec![2]));
+    cache.stop();
+    cluster.stop().unwrap();
+}
+
+#[test]
+fn cached_absence_and_empty_values_are_distinct_even_when_stale() {
+    let cluster = Cluster::start("empty", 10_000).unwrap();
+    let cache = serve("127.0.0.1:0");
+    let mut client = patient(&cache);
+    let mut store = Store::new(cluster.client(), patient(&cache));
+    store.put(b"k", b"current").unwrap();
+
+    for (encoded, value) in [([0], None), ([1], Some(vec![]))] {
+        client.set(b"k", &encoded).unwrap();
+        assert_eq!(store.get(b"k").unwrap(), value);
+        client.delete(vec![b"k".to_vec()]).unwrap();
+        assert!(matches!(client.get(b"k").unwrap(), Lookup::Miss(_)));
+        assert_eq!(store.get_maybe_stale(b"k").unwrap(), (value, true));
+    }
+    assert_eq!(store.db_reads, 0);
+    cache.stop();
+    cluster.stop().unwrap();
+}
+
 /// Hits, misses, an absent key and one asked for twice, in one read. Each is
 /// fetched once and then cached, and with the cache gone it still answers.
 #[test]
