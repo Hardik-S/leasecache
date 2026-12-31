@@ -12,6 +12,7 @@ A look-aside cache in front of [faultline](https://github.com/Hardik-S/faultline
 ## L2. Look-aside, and what the store must give
 - A read asks the cache, and on a miss reads the database and fills the cache. A write goes to the database, then deletes the key from the cache. The cache never writes to the database.
 - **This leans on faultline's reads being linearizable.** A client that gets a lease reads the database after that, so it sees every write committed before the lease was given. With a lagging read replica that is false, and a lease would protect nothing (the paper needs remote markers for that case).
+- **Any node may answer.** A faultline follower asks the leader for the index to read at (faultline D16), so its answers are linearizable too. A follower that answered from its own state would be the lagging read above.
 
 ## L3. Leases
 - A miss may return a lease: a token bound to the key. Only a fill that carries the key's current token is taken.
