@@ -89,11 +89,11 @@ fn cost(key: &[u8], state: &State) -> usize {
 impl Cache {
     /// A cache that holds at most `capacity` bytes. If the client that got a
     /// key's lease hasn't filled it within `lease_time`, another gets one.
-    /// A deleted value can be had, as stale, for `stale_time`. A value is
-    /// handed out for `max_age`, counted from before it was read (L14).
-    /// Tokens count up from
-    /// `first_token`, which a server picks at random: after a restart, no
-    /// token from before may be given out again (L3).
+    /// A deleted value can be had, as stale, for `stale_time`. No value is
+    /// handed out after `max_age`, stale or not, counted from before it was
+    /// read (L14). Tokens count up from `first_token`, which a server picks
+    /// at random: after a restart, no token from before may be given out
+    /// again (L3).
     pub fn new(
         capacity: usize,
         lease_time: Nanos,
@@ -202,8 +202,10 @@ impl Cache {
             return;
         };
         let stale = match &mut slot.state {
-            State::Cached(value, _) => {
-                let until = now.saturating_add(self.stale_time);
+            State::Cached(value, until) => {
+                // Never past its max age: it may have been overwritten long
+                // before this delete (L14).
+                let until = now.saturating_add(self.stale_time).min(*until);
                 Some((std::mem::take(value), until))
             }
             State::Missing { stale, .. } => stale.take(),
@@ -457,6 +459,18 @@ mod tests {
         assert_eq!(c.get(39, b"k"), hit(b"v2"));
         assert_eq!(c.get(22, b"set"), hit(b"v"));
         assert!(matches!(c.get(23, b"set"), Lookup::Miss(_)));
+    }
+
+    /// A delete just before the max age is up doesn't make the value last
+    /// longer.
+    #[test]
+    fn a_stale_value_keeps_its_max_age() {
+        let mut c = Cache::new(1000, LEASE, STALE, 20, 0);
+        c.set(0, b"k", b"v1".to_vec());
+        c.delete(18, b"k");
+        assert!(matches!(c.get(18, b"k"), Lookup::Miss(_)));
+        assert_eq!(c.get(19, b"k"), Lookup::Wait(Some(b"v1".to_vec())));
+        assert_eq!(c.get(20, b"k"), Lookup::Wait(None));
     }
 
     /// Those who wait get the value straight from the fill, so one that is
